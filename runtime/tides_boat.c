@@ -97,14 +97,15 @@ typedef struct {
     double moor_pull;     // 1/s^2: moored, the pull back to its place for each metre away
     double moor_max;      // m/s^2: the most that pull gets
     double pin_slack;     // m Link may slip from his helm spot before he is put back
+    double helm[3];       // the helm spot in the body's own axes (the King of Red Lions: the stern platform by the tiller)
     double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
     .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
-    .deck_x = 2.7, .deck_z = 2.2, .deck_up = 2.0, .deck_down = 0.5,
-    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .cam_follow = 1.0,
+    .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
 };
 
 // ---- state
@@ -451,8 +452,17 @@ bool tides_boat_helm_set(bool want) {
     if (want == atomic_load(&helm)) return want;
     if (want) {
         double l[3], p[3];
-        if (!link_local(l, p) || !on_deck(l)) return false;
-        memcpy(helm_local, l, sizeof helm_local);
+        // Not from the water: a swimming Link stays in the water when moved (his swim keeps him at the surface); he climbs
+        // aboard by swimming into the side, BotW's own climb (measured: on the deck in 3.5 s), then takes the helm here.
+        if (!link_local(l, p) || !by_deck(l) || l[1] < 0.05) return false;
+        // Mounting from the deck or from the shore beside it: Link goes to the helm spot (D-227)
+        double w[3];
+        pthread_mutex_lock(&lock);
+        for (int i = 0; i < 3; i++)
+            w[i] = pose.pos[i] + pose.rot[0][i] * feel.helm[0] + pose.rot[1][i] * feel.helm[1] + pose.rot[2][i] * feel.helm[2];
+        pthread_mutex_unlock(&lock);
+        if (!control_cell_set(&control_cell_player_pos, w)) return false;
+        memcpy(helm_local, feel.helm, sizeof helm_local);
         atomic_store(&in_x, 0); atomic_store(&in_y, 0);
         atomic_store(&helm_paused, false);
         LOG("[boat] at the helm (deck spot %.2f %.2f %.2f)\n", l[0], l[1], l[2]);
@@ -468,13 +478,13 @@ bool tides_boat_helm_set(bool want) {
 void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
     bool on = atomic_load_explicit(&helm, memory_order_relaxed);
     double l[3], p[3];
-    bool raft = link_local(l, p), deck = raft && on_deck(l), near = raft && by_deck(l);
+    bool raft = link_local(l, p), near = raft && by_deck(l);
     if (lx) {
         bool a = (*b >> BIT_A) & 1, bb = (*b >> BIT_B) & 1;
         uint64_t now = plat_now_ns();
         if (in_play && now - toggled_ns > 300000000ull) {
             if (!on && a && !prev_a) {
-                if (deck && tides_boat_helm_set(true)) on = true, toggled_ns = now;
+                if (near && tides_boat_helm_set(true)) on = true, toggled_ns = now;  // (from the deck, the shore or the water beside it)
             } else if (on && ((a && !prev_a) || (bb && !prev_b))) {
                 tides_boat_helm_set(false); on = false; toggled_ns = now;
             }
@@ -535,7 +545,7 @@ void tides_boat_frame(void) {
     if (!atomic_load_explicit(&helm, memory_order_relaxed)) { cam_have = false; return; }
     double l[3], p[3];
     if (!link_local(l, p)) return;
-    if (!on_deck(l)) { tides_boat_helm_set(false); return; }
+    if (!by_deck(l)) { tides_boat_helm_set(false); return; }
     camera_follow();
     double dx = l[0] - helm_local[0], dz = l[2] - helm_local[2];
     if (feel.pin_slack <= 0 || dx * dx + dz * dz <= feel.pin_slack * feel.pin_slack) return;
@@ -555,6 +565,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
     {"sail", 0},  // (not in Feel: handled apart)
+    {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
 #undef K
 };

@@ -30,6 +30,7 @@
 #include "../sheikah_cursor.h"
 #include "../game_flags.h"
 #include "../quick_drop_action.h"
+#include "../tides_boat.h"
 
 extern bool freecam_active(void);
 
@@ -1102,6 +1103,7 @@ static uint64_t auto_continue_buttons(uint64_t player) {
 void input_frame(uint64_t frame) {
     extern uint64_t renderer_present_count(void);
     control_input_frame(renderer_present_count());
+    tides_boat_frame();
     if (g_pad_obj && getenv("SAVAGEWIND_DUMP_PAD") && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
         LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", (unsigned long long)(g_pad_obj - 0x98),
@@ -1174,6 +1176,7 @@ uint64_t input_buttons_now(void) {
         raw = act_gameplay_buttons(raw, game_key, host_buttons);
     uint64_t b = raw | (muted ? 0 : escape_buttons) | script_buttons;
     control_input_apply(&b, NULL, NULL, NULL, NULL);
+    tides_boat_input(&b, NULL, NULL, !ui_menu_active() && !framepace_in_event());
     return b;
 }
 
@@ -1300,6 +1303,7 @@ static void fill_state(Cpu *c) {
         if (dx || dy) lx = dx * m, ly = dy * m;
     }
     control_input_apply(&b, &lx, &ly, &rx, &ry);
+    tides_boat_input(&b, &lx, &ly, in_play);  // (Tides: at the raft's helm the stick steers the boat)
     // (after the control endpoint's buttons and sticks: a scripted press latches as a player's does)
     b = toggle_sprint(b, lx, ly, in_play);
     b = unconsumed_buttons(b);

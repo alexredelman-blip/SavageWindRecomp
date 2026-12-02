@@ -1,0 +1,633 @@
+// Tides of the Wild: the helm. Link boards the game's own sail raft and steers it with the left stick.
+//
+// The raft stays what it is to the game: a floating rigid body in the game's own physics, which Link stands on and is
+// carried by. Only its motion is ours. Once per physics step (tides_boat_step, called from rt_phys_tick at the start of
+// a world's step, runtime/hle/framepace.c) the raft's body is found in the world's islands by its name, and its
+// horizontal velocity and its turn rate about the vertical are set from the helm:
+//   - the stick's forward / back is the speed asked for, its left / right the turn rate asked for;
+//   - both follow what is asked through a critically damped spring (ease in, ease out; no step in speed or turn rate),
+//     with a longer time to coast down than to speed up, so the boat keeps its way when the stick is let go;
+//   - sideways slip dies away quickly, so the boat goes where its bow points, with a little drift in a turn;
+//   - the velocity set is built from the one set the step before, not from what the body then had, so what the game
+//     pushes the raft with between two steps (the wind on its sail, the water's drag) never adds up;
+//   - the vertical speed and the roll and pitch rates are left to the game's buoyancy (roll and pitch get a little
+//     extra damping), so the raft still rides the water;
+//   - a boat held back by something (the shore, a rock) loses the speed it does not have, instead of pushing on.
+// With nobody at the helm the same law runs with nothing asked for and the boat coasts to rest. At rest it is moored:
+// its velocity is no longer set, only damped, with a pull back to where it came to rest (and to the heading it had), as
+// on a short rope. A set velocity would make the raft deaf to everything that pushes it, and Link wading into it would
+// walk straight through; moored, it gives way like any floating thing and still does not drift off on the wind.
+//
+// The helm (tides_boat_input, called where keyboard, mouse, gamepad and scripted input have been combined,
+// runtime/hle/input.c, so all of them work): on the deck the action button takes the helm; at the helm the action
+// button or the cancel button leaves it. At the helm the left stick and the buttons that would make Link walk, jump,
+// crouch or strike are taken out of the game's input. Once per presented frame (tides_boat_frame) Link is held at the
+// place on the deck where he took the helm (the player.pos cell, runtime/control_cells.c), only when he has slipped.
+//
+// The prompt is the game's own. The Tides data mod gives the raft two of the game's action prompts over its deck, "Ride"
+// and "Leave", each with a box told apart by its exact numbers (PROMPT_BOX below; the mod's build writes the same). The
+// game shows the prompt of a box Link stands in; the helm switches the box that does not apply off in memory (its lower
+// corner goes far above its upper one), so the deck offers "Ride" until Link has the helm and "Leave" while he has it.
+// The button itself never reaches the game on the deck: the helm answers it. Without the data mod there is no prompt
+// and the button works the same.
+//
+// The body's layout (hkpWorld, hkpSimulationIsland, hkpEntity and its motion) was read from the running game's memory
+// with the control endpoint's `mem` commands (1.9.0). Every pointer is read through control_mem_peek and checked.
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "control.h"
+#include "control_cells.h"
+#include "control_mem.h"
+#include "framepace.h"
+#include "hle.h"
+#include "pc_cursor.h"
+#include "rt.h"
+#include "tides_boat.h"
+
+// ---- the physics world's layout (1.9.0)
+#define WORLD_ACTIVE 0x40     // hkpWorld: array of active islands {pointer, u32 count}
+#define WORLD_INACTIVE 0x50   // hkpWorld: array of sleeping islands
+#define ISLAND_WORLD 0x20     // hkpSimulationIsland: its world
+#define ISLAND_ENTITIES 0x60  // hkpSimulationIsland: array of bodies
+#define BODY_WORLD 0x10       // hkpEntity: its world
+#define BODY_NAME 0xb0        // hkpEntity: its name (bit 0 of the pointer is a flag)
+#define BODY_ISLAND 0x128     // hkpEntity: its island
+#define BODY_SLEEP_COUNT 0x15d  // hkpEntity's motion + 0xd: steps counted towards sleep (framepace.c, deactivation)
+#define BODY_ROT 0x170        // the motion's transform: three columns of 4 floats
+#define BODY_POS 0x1a0        // ... and the translation
+#define BODY_MASS_INV 0x22c   // 1 / mass (0: not a moving body)
+#define BODY_LIN_VEL 0x230
+#define BODY_ANG_VEL 0x240
+#define MAX_ISLANDS 4096
+#define MAX_BODIES 4096
+
+// A body's name is its rigid body's in the actor's physics file, and the raft's is just "Body", as many others'. The sail's
+// ("BodySail") is its own, and the sail is fixed to its raft, which puts the two in one island, the mast a step from the
+// raft's centre: the raft is the moving "Body" with a "BodySail" of its island within SAIL_REACH (the nearest to Link
+// when the world holds more than one). An island alone is not enough: bodies that float share one.
+static const char RAFT_NAME[] = "Body", SAIL_NAME[] = "BodySail";
+#define SAIL_REACH 3.0f
+#define MAX_SAILS 16
+
+// ---- the feel: every number of the helm in one place, each changeable while the game runs (`boat <name> <value>`,
+// `boat feel` lists them), so tuning by feel needs no rebuild. The boat is not fast and should not be: about a horse's
+// gallop at the top, reached with a quick surge (about 80 % of a change of speed after 1.5 x accel_time, 95 % after
+// 2.4 x, 99 % after 3.3 x).
+typedef struct {
+    double top_speed;     // m/s at full stick forward
+    double reverse_speed; // m/s at full stick back
+    double accel_time;    // s: spring time speeding up
+    double coast_time;    // s: spring time with the stick let go (the drag of a boat left to itself)
+    double brake_time;    // s: spring time when the stick asks against the way the boat goes
+    double turn_rate;     // degrees per second at full stick
+    double turn_time;     // s: spring time of the turn rate
+    double turn_at_rest;  // share of the turn rate left when the boat does not move
+    double turn_full_at;  // m/s from which the whole turn rate is there
+    double slip_time;     // s: sideways slip falls to 1/e in this time
+    double level_time;    // s: extra roll and pitch damping, 1/e time (0: none)
+    double blocked_slack; // m/s the speed kept may be above the speed the body really has
+    double deck_x, deck_z, deck_up, deck_down;  // the deck: half widths, and how far above / below the body's centre
+    double bow[3];        // the bow's direction in the body's own axes (the raft's logs lie along x, its sail across it)
+    double moor_damp;     // s: moored, the raft's own velocity falls to 1/e in this time
+    double moor_pull;     // 1/s^2: moored, the pull back to its place for each metre away
+    double moor_max;      // m/s^2: the most that pull gets
+    double pin_slack;     // m Link may slip from his helm spot before he is put back
+    double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
+} Feel;
+static Feel feel = {
+    .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
+    .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
+    .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
+    .deck_x = 2.7, .deck_z = 2.2, .deck_up = 2.0, .deck_down = 0.5,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .cam_follow = 1.0,
+};
+
+// ---- state
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // guards everything below that is not atomic
+static uint64_t g_body, g_world;        // the raft's body and its world (0: not found)
+// the search for the raft (find_raft)
+#define SEARCH_BODIES 48
+#define SEARCH_PAUSE 30   // steps between two passes
+#define SEARCH_WORLDS 8
+typedef struct { uint64_t world; int list; uint32_t island; int pause; uint64_t best; double best_d; } Search;
+static Search searches[SEARCH_WORLDS];
+static double g_speed, g_speed_vel;     // the speed kept (m/s along the bow) and its spring's rate
+static double g_turn, g_turn_vel;       // the turn rate kept (rad/s about +y) and its spring's rate
+static double g_set_x, g_set_z;         // the level velocity set in the last step (world axes)
+static bool g_moored;                   // at rest with nobody at the helm
+static double g_moor[3];                // where it is moored: x, z, heading (rad)
+static struct { float pos[3], rot[3][4], vel[3], ang[3]; bool ok; uint64_t steps; } pose;  // the body before our write
+static struct { uint64_t n, flips; double max_dv, max_dw, max_tilt, max_w, max_v; float last_w, last_v, last_dw; } stats;
+static double g_sail = 1.0;             // the sail: 0 down .. 1 fully up (P1: always up; the stick is the thrust)
+static _Atomic bool helm;               // Link is at the helm
+static _Atomic int32_t in_x, in_y;      // the left stick at the helm (-32767..32767)
+static double helm_local[3];            // Link's helm spot in the body's axes
+static bool prev_a, prev_b;
+static uint64_t toggled_ns;
+static uint64_t pins;
+static _Atomic bool helm_paused;        // at the helm, but the game is not in play (a menu, an event, a dialogue): no steering
+
+// The prompts' boxes: lower corner, upper corner (the raft's own axes), as the data mod writes them
+#define PROMPT_OFF 1000.0f       // a lower corner's height that switches its box off
+#define PROMPT_MAX_AT 0x28       // where the game keeps a box's upper corner, from its lower one (read from memory, 1.9.0)
+static const float PROMPT_BOX[2][2][3] = {
+    {{-2.7031f, -0.5117f, -2.2031f}, {2.7031f, 2.0117f, 2.2031f}},  // Ride
+    {{-2.7047f, -0.5133f, -2.2047f}, {2.7047f, 2.0133f, 2.2047f}},  // Leave
+};
+static struct {
+    uint64_t body;        // the raft the boxes were looked for
+    int state;            // 0 to look for Ride's box, 1 looking, 2 to look for Leave's, 3 looking, 4 done
+    uint64_t at[2];       // where each box's lower corner is (0: not found)
+    uint64_t wait_until;  // no new search before this (ns)
+    int tries;            // searches that found nothing (no data mod: give up after a few)
+} prompt;
+
+#define BIT_A 0
+#define BIT_B 1
+#define BIT_X 2
+#define BIT_Y 3
+#define BIT_LSTICK 4
+
+RT_ON_RESET(tides_boat_reset) {
+    pthread_mutex_lock(&lock);
+    g_body = g_world = 0; memset(searches, 0, sizeof searches); g_speed = g_speed_vel = g_turn = g_turn_vel = g_set_x = g_set_z = 0; g_moored = false;
+    memset(&pose, 0, sizeof pose); memset(&stats, 0, sizeof stats);
+    pthread_mutex_unlock(&lock);
+    memset(&prompt, 0, sizeof prompt);
+    atomic_store(&helm, false);
+}
+
+// A critically damped spring towards target (time: about 95 % of a change after 2.4 x time)
+static double spring(double cur, double target, double *rate, double time, double dt) {
+    if (time < 1e-3) { *rate = 0; return target; }
+    double omega = 2.0 / time, x = omega * dt;
+    double e = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+    double change = cur - target, t = (*rate + omega * change) * dt;
+    *rate = (*rate - omega * t) * e;
+    return target + (change + t) * e;
+}
+
+static bool peek64(uint64_t a, uint64_t *v) { return control_mem_peek(a, v, 8); }
+static bool named(uint64_t body, uint64_t world, const char *want, size_t size) {  // (size counts the closing 0: the whole name)
+    uint64_t w = 0, name = 0;
+    char s[16] = {0};
+    float minv = 0;
+    return size <= sizeof s && peek64(body + BODY_WORLD, &w) && w == world && peek64(body + BODY_NAME, &name) &&
+           (name &= ~1ull) > 0x10000 && control_mem_peek(name, s, size) && !memcmp(s, want, size) &&
+           control_mem_peek(body + BODY_MASS_INV, &minv, 4) && minv > 0;
+}
+static bool is_raft(uint64_t body, uint64_t world) { return named(body, world, RAFT_NAME, sizeof RAFT_NAME); }
+static bool array(uint64_t at, uint64_t *data, uint32_t *count, uint32_t max) {
+    return peek64(at, data) && control_mem_peek(at + 8, count, 4) && *count <= max && (*count == 0 || *data > 0x10000);
+}
+// Is the body kept still one of the world's bodies (its island lists it and the world lists its island)?
+static bool still_there(uint64_t body, uint64_t world) {
+    uint64_t isl = 0, w = 0, data = 0, e = 0;
+    uint32_t n = 0;
+    if (!peek64(body + BODY_ISLAND, &isl) || isl < 0x10000 || !peek64(isl + ISLAND_WORLD, &w) || w != world) return false;
+    if (!array(isl + ISLAND_ENTITIES, &data, &n, MAX_BODIES)) return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (peek64(data + 8ull * i, &e) && e == body) return is_raft(body, world);
+    return false;
+}
+// The search for the raft goes through a world's islands a few at a time, SEARCH_BODIES bodies a step at most (a
+// town holds thousands of bodies, and a whole pass in one step showed in the frame times there); a pass that found
+// nothing is followed by a pause. One search state for each world the game steps.
+
+// One step of the search. Returns the raft's body when a pass has ended and found one, else 0.
+static uint64_t find_raft(uint64_t world) {
+    static const int lists[] = {WORLD_ACTIVE, WORLD_INACTIVE};
+    Search *q = NULL;
+    for (int i = 0; i < SEARCH_WORLDS && !q; i++)
+        if (searches[i].world == world || !searches[i].world) q = &searches[i];
+    if (!q) return 0;
+    if (q->world != world) { memset(q, 0, sizeof *q); q->world = world; }
+    if (q->pause > 0) { q->pause--; return 0; }
+    double link[3];
+    bool have_link = control_cell_get(&control_cell_player_pos, link);
+    uint32_t seen = 0;
+    while (q->list < 2 && seen < SEARCH_BODIES) {
+        uint64_t islands = 0, bodies = 0, isl = 0, body = 0;
+        uint32_t ni = 0, nb = 0;
+        if (!array(world + lists[q->list], &islands, &ni, MAX_ISLANDS) || q->island >= ni) { q->list++; q->island = 0; continue; }
+        uint32_t i = q->island++;
+        if (!peek64(islands + 8ull * i, &isl) || isl < 0x10000 || !array(isl + ISLAND_ENTITIES, &bodies, &nb, MAX_BODIES)) { seen++; continue; }
+        seen += nb ? nb : 1;
+        float sails[MAX_SAILS][3];
+        int ns = 0;
+        for (uint32_t k = 0; k < nb && ns < MAX_SAILS; k++)
+            if (peek64(bodies + 8ull * k, &body) && body > 0x10000 && named(body, world, SAIL_NAME, sizeof SAIL_NAME) &&
+                control_mem_peek(body + BODY_POS, sails[ns], sizeof sails[ns])) ns++;
+        for (uint32_t k = 0; ns && k < nb; k++) {
+            float p[3];
+            if (!peek64(bodies + 8ull * k, &body) || body < 0x10000 || !is_raft(body, world) ||
+                !control_mem_peek(body + BODY_POS, p, sizeof p)) continue;
+            bool mast = false;
+            for (int j = 0; j < ns && !mast; j++)
+                mast = fabsf(p[0] - sails[j][0]) < SAIL_REACH && fabsf(p[1] - sails[j][1]) < SAIL_REACH && fabsf(p[2] - sails[j][2]) < SAIL_REACH;
+            if (!mast) continue;
+            double d = have_link ? hypot(p[0] - link[0], p[2] - link[2]) : 0;
+            if (!q->best || d < q->best_d) q->best = body, q->best_d = d;
+        }
+    }
+    if (q->list < 2) return 0;  // (the pass goes on in the next step)
+    uint64_t found = q->best;
+    q->list = 0; q->island = 0; q->best = 0; q->pause = SEARCH_PAUSE;
+    return found && still_there(found, world) ? found : 0;
+}
+
+// The speed the boat is asked to reach (m/s along the bow) from the helm's forward / back (-1..1) and the sail (0..1).
+// This is the one place thrust is decided. For now the stick asks for speed directly and the sail only scales going
+// ahead; when the wind drives the boat, this becomes sail height x what the wind gives at its angle to the bow.
+static double thrust(double stick_y, double sail) {
+    return stick_y >= 0 ? stick_y * sail * feel.top_speed : stick_y * feel.reverse_speed;
+}
+
+// Once per step of a physics world, before the step. ratio: the step's length in console frames (1/30 s).
+void tides_boat_step(uint64_t world, float ratio) {
+    double dt = (ratio > 0 && ratio <= 1 ? ratio : 1) / 30.0;
+    pthread_mutex_lock(&lock);
+    if (g_body && g_world == world && !still_there(g_body, world)) {
+        LOG("[boat] the raft is gone\n");
+        g_body = g_world = 0; pose.ok = false; g_speed = g_speed_vel = g_turn = g_turn_vel = g_set_x = g_set_z = 0; g_moored = false;
+        atomic_store(&helm, false);
+    }
+    if (!g_body) {
+        uint64_t b = find_raft(world);
+        if (!b) goto out;
+        g_body = b; g_world = world; g_moored = false;
+        LOG("[boat] the raft's body: %#llx in world %#llx\n", (unsigned long long)b, (unsigned long long)world);
+    }
+    if (g_world != world) goto out;
+    float rot[3][4], pos[4], lv[4], av[4];
+    if (!control_mem_peek(g_body + BODY_ROT, rot, sizeof rot) || !control_mem_peek(g_body + BODY_POS, pos, sizeof pos) ||
+        !control_mem_peek(g_body + BODY_LIN_VEL, lv, sizeof lv) || !control_mem_peek(g_body + BODY_ANG_VEL, av, sizeof av)) goto out;
+    // the bow, level: the body's bow axis in the world, its vertical part dropped
+    double bx = 0, bz = 0, up = rot[1][1];
+    for (int i = 0; i < 3; i++) bx += rot[i][0] * feel.bow[i], bz += rot[i][2] * feel.bow[i];
+    double bl = hypot(bx, bz);
+    if (!(bl > 0.2) || !isfinite(bl)) goto out;  // (standing on end: leave it to the game)
+    bx /= bl; bz /= bl;
+    double v_fwd = lv[0] * bx + lv[2] * bz, v_side = lv[0] * bz - lv[2] * bx;
+
+    // what the body did in the last step, for the smoothness figures (`boat stats`)
+    if (pose.ok) {
+        double dv = fabs(v_fwd - stats.last_v), dw = av[1] - stats.last_w;
+        if (dv > stats.max_dv) stats.max_dv = dv;
+        if (fabs(dw) > stats.max_dw) stats.max_dw = fabs(dw);
+        if (dw * stats.last_dw < 0 && fabs(dw) > 0.02 && fabs(stats.last_dw) > 0.02) stats.flips++;  // (turn rate changes that reverse, above 1 degree / s a step)
+        stats.last_dw = (float)dw;
+        double tilt = acos(up > 1 ? 1 : up < -1 ? -1 : up) * 57.29577951308232;
+        if (tilt > stats.max_tilt) stats.max_tilt = tilt;
+        if (fabs(av[1]) > stats.max_w) stats.max_w = fabs(av[1]);
+        if (fabs(v_fwd) > stats.max_v) stats.max_v = fabs(v_fwd);
+        stats.n++;
+    }
+    stats.last_v = (float)v_fwd; stats.last_w = av[1];
+    memcpy(pose.pos, pos, sizeof pose.pos); memcpy(pose.rot, rot, sizeof pose.rot);
+    memcpy(pose.vel, lv, sizeof pose.vel); memcpy(pose.ang, av, sizeof pose.ang);
+    pose.ok = true; pose.steps++;
+
+    // the helm's wishes
+    bool on = atomic_load(&helm);
+    double sx = on ? atomic_load(&in_x) / 32767.0 : 0, sy = on ? atomic_load(&in_y) / 32767.0 : 0;
+    // a stick moves in a circle, and full ahead with full rudder should be both in full: stretch the circle to the square
+    // (keys, which give both axes in full, are only held to it)
+    double m = hypot(sx, sy), big = fmax(fabs(sx), fabs(sy));
+    if (big > 1e-6) { double k = fmin(m, 1.0) / big; sx *= k; sy *= k; }
+    double want = thrust(sy, g_sail);
+    if (!on && fabs(g_speed) < 0.05 && fabs(g_turn) < 0.005 && fabs(v_fwd) < 1.0) {
+        // moored: damp what the body has, pull it back to its place
+        double heading = atan2(bx, bz);
+        if (!g_moored) { g_moored = true; g_moor[0] = pos[0]; g_moor[1] = pos[2]; g_moor[2] = heading; }
+        double k = exp(-dt / feel.moor_damp), dx = g_moor[0] - pos[0], dz = g_moor[1] - pos[2], d = hypot(dx, dz);
+        double a = fmin(d * feel.moor_pull, feel.moor_max), dh = g_moor[2] - heading;
+        if (dh > 3.14159265358979) dh -= 6.28318530717959;
+        if (dh < -3.14159265358979) dh += 6.28318530717959;
+        float mlv[3] = {(float)(lv[0] * k + (d > 1e-6 ? dx / d * a * dt : 0)), lv[1], (float)(lv[2] * k + (d > 1e-6 ? dz / d * a * dt : 0))};
+        float mav[3] = {av[0], (float)(av[1] * k + fmax(-0.5, fmin(0.5, dh * feel.moor_pull)) * dt), av[2]};
+        g_speed = g_speed_vel = g_turn = g_turn_vel = 0; g_set_x = mlv[0]; g_set_z = mlv[2];
+        for (int i = 0; i < 3; i++) if (!isfinite(mlv[i]) || !isfinite(mav[i])) goto out;
+        control_mem_poke(g_body + BODY_LIN_VEL, mlv, sizeof mlv);
+        control_mem_poke(g_body + BODY_ANG_VEL, mav, sizeof mav);
+        goto out;
+    }
+    g_moored = false;
+    // held back by something: keep no more speed than the body has (plus a little)
+    if (g_speed > v_fwd + feel.blocked_slack) g_speed = v_fwd + feel.blocked_slack, g_speed_vel = 0;
+    if (g_speed < v_fwd - feel.blocked_slack) g_speed = v_fwd - feel.blocked_slack, g_speed_vel = 0;
+    double time = fabs(sy) < 0.05 ? feel.coast_time : want * g_speed < 0 || fabs(want) < fabs(g_speed) ? feel.brake_time : feel.accel_time;
+    g_speed = spring(g_speed, want, &g_speed_vel, time, dt);
+    double share = feel.turn_at_rest + (1 - feel.turn_at_rest) * fmin(1.0, fabs(g_speed) / feel.turn_full_at);
+    double want_turn = -sx * feel.turn_rate / 57.29577951308232 * share;  // (+y turns to port: stick right is a negative rate)
+    g_turn = spring(g_turn, want_turn, &g_turn_vel, feel.turn_time, dt);
+
+    // sideways: what was set last step, seen from where the bow points now (a turn leaves some of the way made as
+    // slip), unless the body no longer has it (held back sideways); it dies away
+    double side = g_set_x * bz - g_set_z * bx;
+    if (fabs(side - v_side) > feel.blocked_slack) side = v_side;
+    side *= exp(-dt / feel.slip_time);
+    g_set_x = bx * g_speed + bz * side; g_set_z = bz * g_speed - bx * side;
+    float nlv[3] = {(float)g_set_x, lv[1], (float)g_set_z};
+    double k = feel.level_time > 0 ? exp(-dt / feel.level_time) : 1;
+    float nav[3] = {(float)(av[0] * k), (float)g_turn, (float)(av[2] * k)};
+    for (int i = 0; i < 3; i++) if (!isfinite(nlv[i]) || !isfinite(nav[i])) goto out;
+    control_mem_poke(g_body + BODY_LIN_VEL, nlv, sizeof nlv);
+    control_mem_poke(g_body + BODY_ANG_VEL, nav, sizeof nav);
+    // a body under way or under the helm must not fall asleep (a sleeping body ignores its velocity)
+    if (on || fabs(g_speed) > 0.05 || fabs(g_turn) > 0.01) {
+        uint8_t zero = 0;
+        control_mem_poke(g_body + BODY_SLEEP_COUNT, &zero, 1);
+    }
+out:
+    pthread_mutex_unlock(&lock);
+}
+
+// The boat as other code sees it (the sailing camera, effects and sound to come): false when there is no raft
+bool tides_boat_state(TidesBoatState *out) {
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&lock);
+    bool ok = pose.ok && g_body;
+    if (ok) {
+        double bx = 0, bz = 0;
+        for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
+        double bl = hypot(bx, bz);
+        if (bl < 1e-6) bx = 0, bz = 1, bl = 1;
+        out->found = true;
+        out->helm = atomic_load(&helm);
+        out->moored = g_moored;
+        for (int i = 0; i < 3; i++) out->pos[i] = pose.pos[i];
+        out->heading = (float)(atan2(bx, bz) * 57.29577951308232);
+        out->speed = (float)((pose.vel[0] * bx + pose.vel[2] * bz) / bl);
+        out->turn = (float)(pose.ang[1] * 57.29577951308232);
+        out->sail = (float)g_sail;
+        out->top_speed = (float)feel.top_speed;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+void tides_boat_sail_set(double sail) {
+    pthread_mutex_lock(&lock);
+    g_sail = sail < 0 ? 0 : sail > 1 ? 1 : sail;
+    pthread_mutex_unlock(&lock);
+}
+
+// Link's place in the body's own axes; false when there is no raft or no Link
+static bool link_local(double local[3], double link[3]) {
+    pthread_mutex_lock(&lock);
+    bool ok = pose.ok;
+    pthread_mutex_unlock(&lock);
+    if (!ok || !control_cell_get(&control_cell_player_pos, link)) return false;  // (no raft: nothing is read)
+    pthread_mutex_lock(&lock);
+    ok = pose.ok;
+    if (ok) {
+        double d[3] = {link[0] - pose.pos[0], link[1] - pose.pos[1], link[2] - pose.pos[2]};
+        for (int i = 0; i < 3; i++) local[i] = pose.rot[i][0] * d[0] + pose.rot[i][1] * d[1] + pose.rot[i][2] * d[2];
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+static bool on_deck(const double l[3]) {
+    return fabs(l[0]) <= feel.deck_x && fabs(l[2]) <= feel.deck_z && l[1] >= -feel.deck_down && l[1] <= feel.deck_up;
+}
+// On the deck or a step around it: where the game may be showing the deck's prompt, so the button must not reach it
+static bool by_deck(const double l[3]) {
+    return fabs(l[0]) <= feel.deck_x + 1 && fabs(l[2]) <= feel.deck_z + 1 && l[1] >= -feel.deck_down - 1.5 && l[1] <= feel.deck_up + 1.5;
+}
+
+// The prompts' boxes: found once for each raft (a search of memory on a background thread, runtime/control_mem.c), then
+// the one that does not apply is kept switched off. Called once per presented frame.
+static void prompt_frame(void) {
+    pthread_mutex_lock(&lock);
+    uint64_t body = g_body;
+    pthread_mutex_unlock(&lock);
+    uint64_t now = plat_now_ns();
+    if (body != prompt.body) {
+        // (a raft has just come into the world, often at the end of a warp: let that settle, the search is shared)
+        memset(&prompt, 0, sizeof prompt); prompt.body = body; prompt.wait_until = now + 3000000000ull;
+    }
+    if (!body) return;
+    if (prompt.state == 0 || prompt.state == 2) {
+        if (now < prompt.wait_until) return;
+        if (control_mem_find_vec3_start(PROMPT_BOX[prompt.state / 2][0], 0.0002f)) prompt.state++;
+        else prompt.wait_until = now + 500000000ull;  // (another search is running: try again in a moment)
+        return;
+    }
+    if (prompt.state == 1 || prompt.state == 3) {
+        uint64_t cand[CONTROL_MEM_VEC_MAX];
+        size_t n = 0;
+        int st = control_mem_find_vec3_poll(cand, CONTROL_MEM_VEC_MAX, &n);
+        if (st == 1) return;
+        int which = prompt.state / 2;
+        for (size_t i = 0; st == 2 && i < n; i++) {
+            float max[3];
+            if (!control_mem_peek(cand[i] + PROMPT_MAX_AT, max, sizeof max)) continue;
+            if (fabsf(max[0] - PROMPT_BOX[which][1][0]) < 0.0002f && fabsf(max[1] - PROMPT_BOX[which][1][1]) < 0.0002f &&
+                fabsf(max[2] - PROMPT_BOX[which][1][2]) < 0.0002f) { prompt.at[which] = cand[i]; break; }
+        }
+        if (which == 1) LOG("[boat] prompts: Ride %s, Leave %s\n", prompt.at[0] ? "found" : "not found", prompt.at[1] ? "found" : "not found");
+        prompt.state++;
+        if (which == 1 && (!prompt.at[0] || !prompt.at[1]) && ++prompt.tries < 3) prompt.state = 0, prompt.wait_until = now + 5000000000ull;
+        return;
+    }
+    bool on = atomic_load(&helm);
+    for (int i = 0; i < 2; i++) {
+        float x = 0, y = 0, want = (i == 0) == on ? PROMPT_OFF : PROMPT_BOX[i][0][1];
+        if (!prompt.at[i]) continue;
+        if (!control_mem_peek(prompt.at[i], &x, 4) || fabsf(x - PROMPT_BOX[i][0][0]) > 0.0002f) {  // (no longer the box: look again)
+            prompt.state = 0; prompt.at[0] = prompt.at[1] = 0; prompt.tries = 0; prompt.wait_until = now + 2000000000ull;
+            return;
+        }
+        if (control_mem_peek(prompt.at[i] + 4, &y, 4) && y != want) control_mem_poke(prompt.at[i] + 4, &want, 4);
+    }
+}
+
+bool tides_boat_helm_set(bool want) {
+    if (want == atomic_load(&helm)) return want;
+    if (want) {
+        double l[3], p[3];
+        if (!link_local(l, p) || !on_deck(l)) return false;
+        memcpy(helm_local, l, sizeof helm_local);
+        atomic_store(&in_x, 0); atomic_store(&in_y, 0);
+        atomic_store(&helm_paused, false);
+        LOG("[boat] at the helm (deck spot %.2f %.2f %.2f)\n", l[0], l[1], l[2]);
+    } else {
+        LOG("[boat] left the helm\n");
+    }
+    atomic_store(&helm, want);
+    return want;
+}
+
+// Where the game's input has been put together. lx, ly NULL: buttons only. in_play: Link is under the player's control
+// (no menu, no event, no dialogue).
+void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
+    bool on = atomic_load_explicit(&helm, memory_order_relaxed);
+    double l[3], p[3];
+    bool raft = link_local(l, p), deck = raft && on_deck(l), near = raft && by_deck(l);
+    if (lx) {
+        bool a = (*b >> BIT_A) & 1, bb = (*b >> BIT_B) & 1;
+        uint64_t now = plat_now_ns();
+        if (in_play && now - toggled_ns > 300000000ull) {
+            if (!on && a && !prev_a) {
+                if (deck && tides_boat_helm_set(true)) on = true, toggled_ns = now;
+            } else if (on && ((a && !prev_a) || (bb && !prev_b))) {
+                tides_boat_helm_set(false); on = false; toggled_ns = now;
+            }
+        }
+        prev_a = a; prev_b = bb;
+    }
+    if (!on) {
+        // by the deck the action button is the helm's alone (the game's prompt there is answered here, not by the game);
+        // the press that left the helm is not also a sprint
+        if (in_play && near) *b &= ~(1ull << BIT_A);
+        if (plat_now_ns() - toggled_ns < 300000000ull) *b &= ~((1ull << BIT_A) | (1ull << BIT_B));
+        return;
+    }
+    if (lx && in_play == atomic_load(&helm_paused)) {
+        atomic_store(&helm_paused, !in_play);
+        LOG("[boat] the helm %s (menu %d, title %d, event %d, dialogue %d, cursor %d)\n", in_play ? "has the stick again" : "waits: the game is not in play",
+            framepace_menu_ui(), framepace_title_ui(), framepace_in_event(), framepace_dialogue_ui(), pc_cursor_active());
+    }
+    if (!in_play) {
+        if (lx) { atomic_store(&in_x, 0); atomic_store(&in_y, 0); }
+        return;
+    }
+    *b &= ~((1ull << BIT_A) | (1ull << BIT_B) | (1ull << BIT_X) | (1ull << BIT_Y) | (1ull << BIT_LSTICK));
+    if (lx) {
+        atomic_store(&in_x, *lx); atomic_store(&in_y, *ly);
+        *lx = 0; *ly = 0;
+    }
+}
+
+// The game's camera stays where the player left it while Link stands still, so a turning boat would turn away under it.
+// At the helm the camera is carried round with the boat: its eye is turned about its target by what the bow turned since
+// the last frame (the camera cells, runtime/control_cells.c). The right stick still turns it as ever, on top.
+static double cam_heading;
+static bool cam_have;
+static uint64_t cam_turns;
+static void camera_follow(void) {
+    pthread_mutex_lock(&lock);
+    double bx = 0, bz = 0;
+    for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
+    pthread_mutex_unlock(&lock);
+    double heading = atan2(bx, bz), d = cam_have ? heading - cam_heading : 0;
+    cam_heading = heading; cam_have = true;
+    if (d > 3.14159265358979) d -= 6.28318530717959;
+    if (d < -3.14159265358979) d += 6.28318530717959;
+    d *= feel.cam_follow;
+    if (fabs(d) < 1e-6 || fabs(d) > 0.2) return;  // (nothing to do, or a jump: not a turn)
+    double e[3], t[3];
+    if (!control_cell_get(&control_cell_camera_eye, e) || !control_cell_get(&control_cell_camera_target, t)) return;
+    double dx = e[0] - t[0], dz = e[2] - t[2], c = cos(d), sn = sin(d);
+    e[0] = t[0] + dx * c + dz * sn;
+    e[2] = t[2] - dx * sn + dz * c;
+    if (control_cell_set(&control_cell_camera_eye, e)) cam_turns++;
+}
+
+// Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
+void tides_boat_frame(void) {
+    prompt_frame();
+    if (!atomic_load_explicit(&helm, memory_order_relaxed)) { cam_have = false; return; }
+    double l[3], p[3];
+    if (!link_local(l, p)) return;
+    if (!on_deck(l)) { tides_boat_helm_set(false); return; }
+    camera_follow();
+    double dx = l[0] - helm_local[0], dz = l[2] - helm_local[2];
+    if (feel.pin_slack <= 0 || dx * dx + dz * dz <= feel.pin_slack * feel.pin_slack) return;
+    // back onto the spot, sideways only: his height is the deck's, which the game's own physics keeps
+    double t[3] = {helm_local[0], l[1], helm_local[2]}, w[3];
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 3; i++) w[i] = pose.pos[i] + pose.rot[0][i] * t[0] + pose.rot[1][i] * t[1] + pose.rot[2][i] * t[2];
+    pthread_mutex_unlock(&lock);
+    control_cell_set(&control_cell_player_pos, w);
+    pins++;
+}
+
+// ---- the `boat` command (developer mode): state, helm, tuning, smoothness figures
+static const struct { const char *name; size_t off; } feel_keys[] = {
+#define K(n) {#n, offsetof(Feel, n)}
+    K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
+    K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
+    K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
+    {"sail", 0},  // (not in Feel: handled apart)
+    {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
+#undef K
+};
+static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if (argc == 3 && !strcmp(argv[1], "helm") && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+        bool want = !strcmp(argv[2], "on");
+        if (tides_boat_helm_set(want) != want) { control_fail(r, "Link is not on the raft's deck"); return; }
+    } else if ((argc == 4 && !strcmp(argv[1], "set")) || (argc == 3 && strcmp(argv[1], "stats") && strcmp(argv[1], "helm"))) {
+        const char *key = argv[argc - 2], *val = argv[argc - 1];
+        size_t i = 0, n = sizeof feel_keys / sizeof *feel_keys;
+        while (i < n && strcmp(feel_keys[i].name, key)) i++;
+        char *end;
+        double v = strtod(val, &end);
+        if (i == n || end == val || *end || !isfinite(v)) { control_fail(r, "Usage: boat <name> <number> (boat feel lists the names)"); return; }
+        pthread_mutex_lock(&lock);
+        if (!strcmp(key, "sail")) g_sail = v < 0 ? 0 : v > 1 ? 1 : v;
+        else *(double *)((char *)&feel + feel_keys[i].off) = v;
+        pthread_mutex_unlock(&lock);
+    } else if (argc == 3 && !strcmp(argv[1], "stats") && !strcmp(argv[2], "reset")) {
+        pthread_mutex_lock(&lock);
+        stats.n = stats.flips = 0; stats.max_dv = stats.max_dw = stats.max_tilt = stats.max_w = stats.max_v = 0;
+        pthread_mutex_unlock(&lock);
+    } else if (argc == 2 && !strcmp(argv[1], "feel")) {
+        for (size_t i = 0; i < sizeof feel_keys / sizeof *feel_keys; i++)
+            control_field_num(r, feel_keys[i].name, !strcmp(feel_keys[i].name, "sail") ? g_sail : *(double *)((char *)&feel + feel_keys[i].off));
+        return;
+    } else if (argc != 1) {
+        control_fail(r, "Usage: boat [helm on|off | <name> <number> | feel | stats reset]");
+        return;
+    }
+    double l[3] = {0}, p[3] = {0};
+    bool link = link_local(l, p);
+    pthread_mutex_lock(&lock);
+    control_field_bool(r, "found", g_body != 0);
+    control_field_bool(r, "helm", atomic_load(&helm));
+    if (pose.ok) {
+        double bx = 0, bz = 0;
+        for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
+        control_field_num(r, "x", pose.pos[0]); control_field_num(r, "y", pose.pos[1]); control_field_num(r, "z", pose.pos[2]);
+        control_field_num(r, "heading", atan2(bx, bz) * 57.29577951308232);  // (as `pos`: 0 looks along +z, 90 along +x)
+        control_field_num(r, "speed", pose.vel[0] * bx / hypot(bx, bz) + pose.vel[2] * bz / hypot(bx, bz));
+        control_field_num(r, "vy", pose.vel[1]);
+        control_field_num(r, "turn", pose.ang[1] * 57.29577951308232);
+        control_field_num(r, "tilt", acos(fmin(1.0, fmax(-1.0, pose.rot[1][1]))) * 57.29577951308232);
+        control_field_num(r, "sail", g_sail);
+        control_field_bool(r, "moored", g_moored);
+        control_field_num(r, "speed_kept", g_speed);
+        control_field_num(r, "turn_kept", g_turn * 57.29577951308232);
+        control_field_int(r, "steps", (int64_t)pose.steps);
+    }
+    if (link) {
+        control_field_num(r, "link_x", l[0]); control_field_num(r, "link_y", l[1]); control_field_num(r, "link_z", l[2]);
+        control_field_bool(r, "on_deck", pose.ok && on_deck(l));
+    }
+    control_field_int(r, "pins", (int64_t)pins);
+    control_field_bool(r, "helm_paused", atomic_load(&helm_paused));
+    control_field_num(r, "stick_x", atomic_load(&in_x) / 32767.0); control_field_num(r, "stick_y", atomic_load(&in_y) / 32767.0);
+    control_field_int(r, "cam_turns", (int64_t)cam_turns);
+    control_field_bool(r, "prompt_ride", prompt.at[0] != 0); control_field_bool(r, "prompt_leave", prompt.at[1] != 0);
+    control_field_int(r, "stats_steps", (int64_t)stats.n);
+    control_field_num(r, "max_speed_step", stats.max_dv);                       // m/s: the largest change of speed in one step
+    control_field_num(r, "max_turn_step", stats.max_dw * 57.29577951308232);    // degrees / s: the largest change of turn rate in one step
+    control_field_int(r, "turn_flips", (int64_t)stats.flips);
+    control_field_num(r, "max_tilt", stats.max_tilt);
+    control_field_num(r, "max_turn", stats.max_w * 57.29577951308232);
+    control_field_num(r, "max_speed", stats.max_v);
+    pthread_mutex_unlock(&lock);
+}
+
+void tides_boat_control_init(void) {
+    static const ControlCmd cmds[] = {
+        {"boat", "[helm on|off | <name> <number> | feel | stats reset]",
+         "Tides: the raft's place, heading, speed and turn rate, the helm, its tuning and the smoothness figures", cmd_boat},
+    };
+    control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
+}

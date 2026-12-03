@@ -3154,12 +3154,18 @@ static VkPipelineLayout make_layout(const VkBindingInfo *binds, int nbinds, VkDe
 }
 
 static uint64_t hmix(uint64_t h, const void *p, size_t n);
+// Where SAVAGEWIND_SAVE_MSL writes: build/glsl under the data root, or the folder SAVAGEWIND_GLSL_SAVE_DIR names
+// (Tides of the Wild: a test build sharing a data root keeps its saved translations out of that root's build/).
+static const char *glsl_save_dir(void) {
+    const char *e = getenv("SAVAGEWIND_GLSL_SAVE_DIR");
+    return e && *e ? e : "build/glsl";
+}
 static void save_glsl(const char *src, uint64_t addr, const char *suffix) {
     if (!getenv("SAVAGEWIND_SAVE_MSL")) return;
-    mkdir("build/glsl", 0755);
-    char path[256];
+    mkdir(glsl_save_dir(), 0755);
+    char path[1024];
     uint64_t h = addr ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(addr + 0x30), 0x200) : 0;  // ([draw]'s fs hash)
-    snprintf(path, sizeof path, "build/glsl/%llx_%016llx_%s.glsl", (unsigned long long)addr, (unsigned long long)h, suffix);
+    snprintf(path, sizeof path, "%s/%llx_%016llx_%s.glsl", glsl_save_dir(), (unsigned long long)addr, (unsigned long long)h, suffix);
     FILE *f = fopen(path, "w");
     if (f) { fputs(src, f); fclose(f); }
 }
@@ -3278,10 +3284,64 @@ static char *cascade_blend_source(const ShaderInfo *si, int stage) {
     return o;
 }
 
+// A shader of our own in place of a translated one (Tides of the Wild, water stage W3): with SAVAGEWIND_GLSL_DIR set,
+// a stage whose translated source hashes to <h> (FNV-1a 64 of the text without its "// pc" marks, the hash `[glsl-swap]` logs and
+// SAVAGEWIND_SAVE_MSL writes into <save dir>/by-text/) is compiled from <dir>/<h>_<vs|fs|cs>.glsl when that file
+// exists. The file must keep the translation's interface (the same uniform blocks, samplers, inputs and outputs: it
+// is the saved translation with lines added). The key is the text, so every variant of a shader (motion vectors,
+// captures) is its own file, and another build's translation simply finds no file: the game's shader is used.
+// The SPIR-V disk cache is keyed by the source it compiles, so a changed file is compiled again by itself. The
+// look-up runs once per stage build (stage_build, warm_module), never per frame or per draw: no cost while playing.
+static uint64_t hmix(uint64_t h, const void *p, size_t n);
+// (the hash leaves out the "// pc" marks SAVAGEWIND_SAVE_MSL adds: a shader has one name with and without them)
+static uint64_t text_hash(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    while (*s) {
+        const char *e = strchr(s, '\n');
+        size_t n = e ? (size_t)(e - s) + 1 : strlen(s);
+        if (strncmp(s, "    // pc ", 10)) h = hmix(h, s, n);
+        s += n;
+    }
+    return h;
+}
+static char *swap_source(const ShaderInfo *si, int stage) {
+    static const char *dir;
+    static int init;
+    if (!init) { dir = getenv("SAVAGEWIND_GLSL_DIR"); init = 1; }
+    if (!dir || !*dir || !si->msl) return NULL;
+    uint64_t h = text_hash(si->msl);
+    const char *suffix = stage == STAGE_VERTEX ? "vs" : stage == STAGE_FRAGMENT ? "fs" : "cs";
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%016llx_%s.glsl", dir, (unsigned long long)h, suffix);
+    FILE *f = fopen(path, "rb");
+    if (getenv("SAVAGEWIND_SAVE_MSL")) {  // (the translation under its text hash, so the file to write is known)
+        char out[1024];
+        mkdir(glsl_save_dir(), 0755);
+        snprintf(out, sizeof out, "%s/by-text", glsl_save_dir());
+        mkdir(out, 0755);
+        snprintf(out, sizeof out, "%s/by-text/%016llx_%s.glsl", glsl_save_dir(), (unsigned long long)h, suffix);
+        FILE *w = fopen(out, "wb");
+        if (w) { fputs(si->msl, w); fclose(w); }
+    }
+    if (!f) return NULL;
+    char *o = NULL;
+    long n = -1;
+    if (!fseek(f, 0, SEEK_END) && (n = ftell(f)) > 0 && n < (8 << 20) && !fseek(f, 0, SEEK_SET) && (o = malloc((size_t)n + 1))) {
+        if (fread(o, 1, (size_t)n, f) != (size_t)n) { free(o); o = NULL; }
+        else o[n] = 0;
+    }
+    fclose(f);
+    static int nlog;
+    if (nlog++ < 32) LOG("[glsl-swap] %s: %s\n", path, o ? "our source is compiled in place of the translation" : "could not be read");
+    return o;
+}
+
 // The translated source with the fixes above, or NULL for the translation as it is (stage_build and warm_module: the
 // same source, else the precompiled library never matches).
 static char *fixed_source(const ShaderInfo *si, int stage) {
-    char *o = blur_edge_source(si, stage);
+    char *o = swap_source(si, stage);
+    if (o) return o;
+    o = blur_edge_source(si, stage);
     return o ? o : cascade_blend_source(si, stage);
 }
 

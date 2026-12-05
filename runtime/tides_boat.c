@@ -133,6 +133,10 @@ typedef struct {
     double fill_time;     // s (0: off)
     double fill_surge;    // share of top speed added to what the stick asks, times the pulse squared (capped at 1.1 x)
     double fill_kick;     // m/s2: the speed's rate at the moment the sail fills (the spring starts at rest otherwise: no punch)
+    double swim;          // 1: Link swimming in the sea rides the shaders' swell (BFS 6, the renderer lifts him), 0: off
+    double swim_lo, swim_top; // m below and above the sea's level (245) his position may be to count as swimming (the
+                              // game keeps a swimmer's at about 244.98, MEASURED)
+    double swim_tilt;     // share of the swell's slope he tilts with
     double snd_wind;      // the wind rush's level (0: off; BFS 7, runtime/tides_sound.c: BotW's own field wind)
     double snd_sail;      // the sail's flaps and creaks' level (0: off; the sail raft's own sounds)
     double snd_spray;     // the spray's level (0: off; a churn under the wind at speed, louder as the hull drops)
@@ -154,7 +158,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
 };
 
@@ -916,6 +920,45 @@ static void world_wind(void) {
 
 static bool g_camhold_on; static long g_camhold_off; static float g_camhold_v;  // (boat camhold: debugging)
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
+// Link swimming (tides_swim): two copies, the reader takes the one last finished
+static TidesSwim g_swim[2];
+static _Atomic int g_swim_cur = -1;
+static double g_swim_w, g_swim_dy, g_swim_sx, g_swim_sz;  // (eased: in and out of the water, and the height)
+static bool g_swim_now;                                   // (reported)
+bool tides_swim(TidesSwim *out) {
+    int c = atomic_load_explicit(&g_swim_cur, memory_order_acquire);
+    if (c < 0) return false;
+    *out = g_swim[c];
+    return true;
+}
+static void swim_frame(double dt) {
+    double p[3];
+    // (the wave set is loaded by the physics step; read only here)
+    double t = waves.n ? wave_time() : -1;
+    bool ok = t >= 0 && feel.swim > 0.5 && control_cell_get(&control_cell_player_pos, p);
+    double l[3], q[3];
+    bool deck = link_local(l, q) && by_deck(l);   // (on the boat's deck he is not swimming, even with it low in a trough)
+    bool in = ok && !deck && !atomic_load_explicit(&helm, memory_order_relaxed) && p[1] < 245.0 + feel.swim_top && p[1] > 245.0 - feel.swim_lo &&
+              depth_k(p[0], p[2]) > 0.15;
+    g_swim_now = in;
+    g_swim_w = in ? fmin(1.0, g_swim_w + dt / 0.25) : fmax(0.0, g_swim_w - dt / 0.25);
+    if (!ok || g_swim_w <= 0.0) { atomic_store_explicit(&g_swim_cur, -1, memory_order_release); return; }
+    double e = 0.6, h = wave_h(p[0], p[2], t);
+    {   // (his head is about 0.8 m from his root: kept above the highest swell within that reach, whichever way he faces)
+        double r = 0.8, hm = fmax(fmax(wave_h(p[0] + r, p[2], t), wave_h(p[0] - r, p[2], t)), fmax(wave_h(p[0], p[2] + r, t), wave_h(p[0], p[2] - r, t)));
+        h = fmax(h, hm - 0.05);
+    }
+    double sx = (wave_h(p[0] + e, p[2], t) - wave_h(p[0] - e, p[2], t)) / (2 * e), sz = (wave_h(p[0], p[2] + e, t) - wave_h(p[0], p[2] - e, t)) / (2 * e);
+    double k = 1.0 - exp(-dt / 0.06);   // (a touch of smoothing: no jitter, no visible lag)
+    g_swim_dy += (h - g_swim_dy) * k; g_swim_sx += (sx - g_swim_sx) * k; g_swim_sz += (sz - g_swim_sz) * k;
+    int n = atomic_load_explicit(&g_swim_cur, memory_order_relaxed) == 0 ? 1 : 0;
+    TidesSwim *o = &g_swim[n];
+    for (int i = 0; i < 3; i++) o->link[i] = (float)p[i];
+    o->dy = (float)(g_swim_dy * g_swim_w);
+    o->sx = (float)(g_swim_sx * g_swim_w * feel.swim_tilt); o->sz = (float)(g_swim_sz * g_swim_w * feel.swim_tilt);
+    atomic_store_explicit(&g_swim_cur, n, memory_order_release);
+}
+
 static void sound_frame(void) {
     static uint64_t last; static double prev_fill;
     uint64_t now = plat_now_ns();
@@ -930,6 +973,7 @@ static void sound_frame(void) {
     st.fill_started = g_fill > 0.9 && prev_fill <= 0.9; prev_fill = g_fill;
     st.wind_gain = feel.snd_wind; st.sail_gain = feel.snd_sail; st.spray_gain = feel.snd_spray;
     tides_sound_frame(&st);
+    swim_frame(st.dt);
 }
 
 void tides_boat_frame(void) {
@@ -965,7 +1009,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -1090,7 +1134,10 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_num(r, "ride_lean_now", g_ride_lean_deg);
         control_field_num(r, "fill", g_fill);
         control_field_num(r, "wind_deg", feel.wind_deg); control_field_num(r, "wind_set", g_wind_set_n);
-        control_field_num(r, "speed_want", g_want_prev);  // (what the stick asks, the wind's share in: before the wind catch's surge)
+        control_field_num(r, "speed_want", g_want_prev);
+        control_field_bool(r, "swimming", g_swim_now); control_field_num(r, "swim_dy", g_swim_dy * g_swim_w);
+        control_field_num(r, "swim_t", waves.n ? wave_time() : -2); control_field_num(r, "swim_waves", waves.n);
+        control_field_num(r, "swim_k", depth_k(p[0], p[2])); control_field_num(r, "swim_y", p[1]);  // (what the stick asks, the wind's share in: before the wind catch's surge)
         {   double e[3], t[3];
             if (control_cell_get(&control_cell_camera_eye, e) && control_cell_get(&control_cell_camera_target, t))
                 control_field_num(r, "cam_dist", sqrt((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2])));

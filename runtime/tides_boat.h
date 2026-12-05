@@ -57,6 +57,14 @@ typedef struct {
     float arm, elbow;      // radians: his upper arms swung forward, his elbows bent further (hands toward his knees)
 } TidesSeat;
 bool tides_seat(TidesSeat *out);
+// Link swimming in the sea rides the swell our shaders draw (BOAT_FEEL_SPEC 6, 5 Dec): the game's own water is flat, so
+// the renderer lifts and tilts all of Link's models (tides_seat_patch, as the seat) by the swell at his place.
+typedef struct {
+    float link[3];         // his root (the game's player position)
+    float dy;              // m: lifted by the swell's height there
+    float sx, sz;          // the swell's slope there along x and z (m per m), to tilt him with it
+} TidesSwim;
+bool tides_swim(TidesSwim *out);
 // The boat's sounds (runtime/tides_sound.c; BOAT_FEEL_SPEC 7), fed once per presented frame by tides_boat_frame
 typedef struct {
     double dt;            // s since the last frame

@@ -5306,9 +5306,43 @@ static void ts_rot_part(const float A[3][3], float e, float O[3][3]) {
 }
 static float ts_facing[3][3];  // his body's own axes (its Waist matrix's rotation), kept for the palettes drawn without it
 static bool ts_have_facing;
+// (Tides, BOAT_FEEL_SPEC 6) Link swimming in the sea, lifted and tilted with the swell our shaders draw at his place:
+// every palette on him moves by the same G (his root's place as the pivot; the swell's normal for his up)
+static bool tides_swim_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
+    TidesSwim w;
+    if (!tides_swim(&w) || bound < 48 || size < 48) return false;
+    const float *g = (const float *)(uintptr_t)addr;
+    // (a swimmer's model sits about 1.4 m below the game's player position, MEASURED: the height check is wider here)
+    float dx = g[3] - w.link[0], dy = g[7] - w.link[1], dz = g[11] - w.link[2];
+    if (dx * dx + dz * dz > 0.64f || fabsf(dy) > 2.2f) return false;
+    static struct { uint64_t addr, size, gen, serial, seq; VkDescriptorBufferInfo d; } memo[8];
+    __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
+    uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), seq = vk_pending_seq();
+    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq) { *out = m->d; return true; }
+    // the tilt: world up turned onto the swell's normal (-sx, 1, -sz), about the axis up x normal, through his root; then lifted
+    float nrm[3] = {-w.sx, 1.0f, -w.sz}, nl = sqrtf(nrm[0] * nrm[0] + 1.0f + nrm[2] * nrm[2]);
+    for (int i = 0; i < 3; i++) nrm[i] /= nl;
+    float axis[3] = {nrm[2], 0.0f, -nrm[0]}, al = sqrtf(axis[0] * axis[0] + axis[2] * axis[2]), G[3][4];
+    float piv[3] = {w.link[0], w.link[1], w.link[2]};
+    if (al > 1e-6f) { axis[0] /= al, axis[2] /= al; ts_rot(axis, asinf(fminf(al, 1.0f)), piv, G); }
+    else for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) G[r][c] = r == c ? 1.0f : (c == 3 ? piv[r] - piv[r] : 0.0f);
+    G[1][3] += w.dy;   // (G x = R (x - root) + root + dy)
+    static float buf[0x4000 / 4];
+    uint64_t nb = size < sizeof buf ? size : sizeof buf;
+    memcpy(buf, g, nb);
+    int n = (int)((bound < nb ? bound : nb) / 48);
+    const float (*S)[3][4] = (const float (*)[3][4])g;
+    float (*D)[3][4] = (float (*)[3][4])buf;
+    for (int i = 0; i < n; i++) ts_mul(G, S[i], D[i]);
+    *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
+    m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
+    *out = m->d;
+    return true;
+}
 static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
     TidesSeat s;
-    if (!tides_seat(&s) || bound < 48 || size < 48) return false;
+    if (!tides_seat(&s)) return tides_swim_patch(addr, bound, size, out);
+    if (bound < 48 || size < 48) return false;
     const float *g = (const float *)(uintptr_t)addr;
     float dx = g[3] - s.link[0], dy = g[7] - s.link[1], dz = g[11] - s.link[2];
     if (dx * dx + dz * dz > 0.36f || fabsf(dy) > 1.0f) return false;

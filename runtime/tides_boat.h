@@ -54,5 +54,6 @@ typedef struct {
     float hip, knee;       // radians: the thighs swung forward from hanging; the knees bent back from straight
     float w;               // 0..1: how far he has sat down (sitting down takes 0.45 s, standing up 0.3 s)
     float lean;            // radians: his upper body leaning into a turn, toward his right when positive (the stick)
+    float arm, elbow;      // radians: his upper arms swung forward, his elbows bent further (hands toward his knees)
 } TidesSeat;
 bool tides_seat(TidesSeat *out);

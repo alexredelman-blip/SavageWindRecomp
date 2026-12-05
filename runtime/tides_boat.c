@@ -135,6 +135,8 @@ typedef struct {
     double seat_hip;      // degrees: the thighs swung forward from hanging (90: level)
     double seat_knee;     // degrees: the knees bent back from straight
     double seat_lean;     // degrees: his upper body leans into a turn this much at full rudder (plan AN-N01: the spine, max 18)
+    double seat_arm;      // degrees: his upper arms swung forward from where the game's animation has them
+    double seat_elbow;    // degrees: his elbows bent further (with seat_arm: the hands rest toward his knees)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -144,7 +146,7 @@ static Feel feel = {
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0,
-    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0,
+    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
 };
 
 // ---- state
@@ -846,6 +848,7 @@ static void seat_publish(const double p[3], bool sitting) {
     s->hip = (float)(feel.seat_hip * 0.017453292519943295); s->knee = (float)(feel.seat_knee * 0.017453292519943295);
     s->w = (float)g_seat_w;
     s->lean = (float)g_seat_lean;
+    s->arm = (float)(feel.seat_arm * 0.017453292519943295); s->elbow = (float)(feel.seat_elbow * 0.017453292519943295);
     atomic_store_explicit(&g_seat_cur, n, memory_order_release);
 }
 
@@ -911,7 +914,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean),
+    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},

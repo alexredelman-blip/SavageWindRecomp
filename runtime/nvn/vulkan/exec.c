@@ -5368,6 +5368,18 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
             float t4[3][4]; ts_mul(t1, Rkh, t4); ts_mul(t4, S[b + 1], D[b + 1]);  // (Knee: the kneecap's helper, half)
             ts_mul(t2, S[b + 2], D[b + 2]); ts_mul(t2, S[b + 3], D[b + 3]);
             ts_mul(t3, S[b + 4], D[b + 4]); ts_mul(t3, S[b + 5], D[b + 5]);
+            {   // his arms: the upper arm (Arm_1's tree) swung forward about the shoulder, the forearm and hand (Arm_2's)
+                // bent further about the elbow, both on top of the game's own arm pose and the lean (upper)
+                static const int a1[2] = {3, 26}, a2end[2] = {23, 46};
+                static const float sh[2][3] = {{0.183f, 1.359f, 0.0f}, {-0.183f, 1.359f, 0.0f}}, el[2][3] = {{0.423f, 1.359f, 0.0f}, {-0.423f, 1.359f, 0.0f}};
+                int u = a1[side];
+                float sp[3], ep[3], Rs[3][4], Re[3][4], ua[3][4], fa[3][4];
+                ts_pt(S[u], sh[side], sp); ts_pt(S[u + 2], el[side], ep);
+                ts_rot(ax, s.arm * e, sp, Rs); ts_rot(ax, s.elbow * e, ep, Re);
+                ts_mul(upper, Rs, ua); ts_mul(ua, Re, fa);
+                ts_mul(ua, S[u], D[u]); ts_mul(ua, S[u + 1], D[u + 1]);
+                for (int k = u + 2; k <= a2end[side]; k++) ts_mul(fa, S[k], D[k]);
+            }
             if (side == 0) {  // (Belt_A: the tassel at his front left lies along the thigh)
                 float Rh2[3][4], t5[3][4]; ts_rot(ax, 0.5f * s.hip, hp, Rh2); ts_mul(up, Rh2, t5);
                 ts_mul(t5, S[84], D[84]); ts_mul(t1, S[85], D[85]); ts_mul(t1, S[86], D[86]);

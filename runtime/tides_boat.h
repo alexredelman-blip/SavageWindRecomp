@@ -57,3 +57,13 @@ typedef struct {
     float arm, elbow;      // radians: his upper arms swung forward, his elbows bent further (hands toward his knees)
 } TidesSeat;
 bool tides_seat(TidesSeat *out);
+// The boat's sounds (runtime/tides_sound.c; BOAT_FEEL_SPEC 7), fed once per presented frame by tides_boat_frame
+typedef struct {
+    double dt;            // s since the last frame
+    bool active;          // Link at the helm
+    double speed, top;    // m/s along the bow; top speed
+    bool fill_started;    // the wind catch began this frame
+    double rocking;       // rad/s: how fast the hull turns (roll, pitch, yaw)
+    double wind_gain, sail_gain;  // the feel keys snd_wind, snd_sail
+} TidesSoundState;
+void tides_sound_frame(const TidesSoundState *st);

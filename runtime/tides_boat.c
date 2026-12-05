@@ -124,6 +124,10 @@ typedef struct {
     double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
     double wind_speed;    // m/s
     double wind_world;    // 1: the game's own world wind is set to it every frame (P2 probe: grass, flags, the glider)
+    double wind_rune;     // 1: a stand-in for the Slate's wind rune (not offered yet, W3_NOTES 54.6): at the helm, D-pad up
+                          // turns the wind to where the camera looks (any of 360 degrees), the world's with it, with a gust
+    double wind_effect;   // BFS 8, the wind matters: top speed x (1 - wind_effect x (1 - cos of the angle between the
+                          // bow and the way the wind blows) / 2): with it behind, all of it; across, less; into it, least
     // the wind catch (BFS 4: "when the sail fills, a short surge, sail snaps taut ... and a slight camera push"): when the
     // stick asks for most of top speed from slow, a pulse falling from 1 to 0 over fill_time
     double fill_time;     // s (0: off)
@@ -150,7 +154,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
 };
 
@@ -165,6 +169,7 @@ typedef struct { uint64_t world; int list; uint32_t island; int pause; uint64_t 
 static Search searches[SEARCH_WORLDS];
 static double g_speed, g_speed_vel;     // the speed kept (m/s along the bow) and its spring's rate
 static double g_fill, g_want_prev;      // the wind catch's pulse (1 .. 0), and what the stick asked last step
+static int g_wind_set_n;                // how often the wind rune's stand-in has turned the wind (reported)
 static double g_turn, g_turn_vel;       // the turn rate kept (rad/s about +y) and its spring's rate
 static double g_set_x, g_set_z;         // the level velocity set in the last step (world axes)
 static bool g_moored;                   // at rest with nobody at the helm
@@ -338,6 +343,7 @@ static struct {
 #define BIT_X 2
 #define BIT_Y 3
 #define BIT_LSTICK 4
+#define BIT_UP 13     // (the D-pad: nn::hid, as runtime/control_input.c names them)
 
 RT_ON_RESET(tides_boat_reset) {
     pthread_mutex_lock(&lock);
@@ -541,6 +547,10 @@ void tides_boat_step(uint64_t world, float ratio) {
     double m = hypot(sx, sy), big = fmax(fabs(sx), fabs(sy));
     if (big > 1e-6) { double k = fmin(m, 1.0) / big; sx *= k; sy *= k; }
     double want = thrust(sy, g_sail);
+    if (want > 0 && feel.wind_effect > 0) {   // (BFS 8: the wind matters)
+        double wr = feel.wind_deg * 0.017453292519943295, c = sin(wr) * bx + cos(wr) * bz;
+        want *= 1.0 - feel.wind_effect * (1.0 - c) * 0.5;
+    }
     if (!on && fabs(g_speed) < 0.05 && fabs(g_turn) < 0.005 && fabs(v_fwd) < 1.0) {
         // moored: damp what the body has, pull it back to its place
         double heading = atan2(bx, bz);
@@ -764,6 +774,20 @@ void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
         return;
     }
     *b &= ~((1ull << BIT_A) | (1ull << BIT_B) | (1ull << BIT_X) | (1ull << BIT_Y) | (1ull << BIT_LSTICK));
+    {   // (the wind rune's stand-in: D-pad up turns the wind to where the camera looks; the press is the helm's alone)
+        static bool prev_up;
+        bool up = (*b >> BIT_UP) & 1;
+        if (feel.wind_rune > 0.5) {
+            double e[3], t[3], yaw, pitch;
+            if (up && !prev_up && control_cell_camera_angles(e, t, &yaw, &pitch)) {
+                feel.wind_deg = fmod(yaw + 360.0, 360.0); feel.wind_world = 1.0;
+                g_fill = 1.0; g_wind_set_n++;   // (a gust: the wind catch's pulse, its flap and the sail's snap)
+                LOG("[boat] the wind turned to %.0f degrees (the wind rune's stand-in)\n", feel.wind_deg);
+            }
+            *b &= ~(1ull << BIT_UP);
+        }
+        prev_up = up;
+    }
     if (lx) {
         atomic_store(&in_x, *lx); atomic_store(&in_y, *ly);
         *lx = 0; *ly = 0;
@@ -941,7 +965,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -1065,6 +1089,8 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_num(r, "link_x", l[0]); control_field_num(r, "link_y", l[1]); control_field_num(r, "link_z", l[2]);
         control_field_num(r, "ride_lean_now", g_ride_lean_deg);
         control_field_num(r, "fill", g_fill);
+        control_field_num(r, "wind_deg", feel.wind_deg); control_field_num(r, "wind_set", g_wind_set_n);
+        control_field_num(r, "speed_want", g_want_prev);  // (what the stick asks, the wind's share in: before the wind catch's surge)
         {   double e[3], t[3];
             if (control_cell_get(&control_cell_camera_eye, e) && control_cell_get(&control_cell_camera_target, t))
                 control_field_num(r, "cam_dist", sqrt((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2])));

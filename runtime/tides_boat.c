@@ -1091,6 +1091,13 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
 #undef K
 };
 static _Atomic uint64_t g_pick_until;  // (boat pick) until when the renderer logs the boat's draws
+static _Atomic uint64_t g_drawset_until;
+uint64_t tides_drawset(void) {
+    uint64_t u = atomic_load_explicit(&g_drawset_until, memory_order_relaxed);
+    if (!u) return 0;
+    if (plat_now_ns() > u) { atomic_store(&g_drawset_until, 0); return 0; }
+    return u;
+}
 static float g_pick_at[3]; static bool g_pick_use_at;  // (boat pickat: round a given point instead of the boat)
 uint64_t tides_pick(float pos[3]) {
     uint64_t u = atomic_load_explicit(&g_pick_until, memory_order_relaxed);
@@ -1179,9 +1186,16 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_str(r, "status", started ? "started" : "busy");
         return;
     }
+    if (argc == 2 && !strcmp(argv[1], "drawset")) {  // (debugging: 2 s of the main view's shader pairs, as [boat draws] lines)
+        LOG("[boat draws] window\n");
+        atomic_store(&g_drawset_until, plat_now_ns() + 2000000000ull);
+        control_field_str(r, "status", "listing: 2 s of the main view's shader pairs, as [boat draws] lines in the log");
+        return;
+    }
     if (argc == 5 && !strcmp(argv[1], "pickat")) {  // (debugging: as pick, round the point x y z)
         for (int i = 0; i < 3; i++) g_pick_at[i] = strtof(argv[2 + i], NULL);
         g_pick_use_at = true;
+        LOG("[boat pick] round %.2f %.2f %.2f\n", g_pick_at[0], g_pick_at[1], g_pick_at[2]);   // (a mark: where each window starts)
         atomic_store(&g_pick_until, plat_now_ns() + 2000000000ull);
         control_field_str(r, "status", "picking: 2 s of the draws round that point, as [boat pick] lines in the log");
         return;

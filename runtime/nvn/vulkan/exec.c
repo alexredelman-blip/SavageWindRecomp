@@ -3323,6 +3323,21 @@ static uint64_t text_hash(const char *s) {
     }
     return h;
 }
+// (Tides, debugging) `boat drawset`: each distinct pair of shaders drawn in the main view (1000 pixels wide or more)
+// while the window is open, logged once with its vertex count and whether it blends
+static void tides_drawset_draw(const Prog *pr, const CmdRec *r, uint64_t stamp) {
+    static struct { uint64_t vs, fs; } seen[1024];
+    static int nseen;
+    static uint64_t last;
+    if (stamp != last) { last = stamp; nseen = 0; }
+    if (st.viewport[0][2] < 1000) return;
+    uint64_t vs = pr->vi && pr->vi->msl ? text_hash(pr->vi->msl) : 0, fs = pr->fi && pr->fi->msl ? text_hash(pr->fi->msl) : 0;
+    for (int i = 0; i < nseen; i++) if (seen[i].vs == vs && seen[i].fs == fs) return;
+    if (nseen >= 1024) return;
+    seen[nseen].vs = vs, seen[nseen].fs = fs, nseen++;
+    LOG("[boat draws] vs %016llx fs %016llx x %llu %llu %llu\n", (unsigned long long)vs, (unsigned long long)fs,
+        (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
+}
 // (Tides boat, debugging) `boat pick`: a draw whose vertex constants hold a 3 x 4 matrix with its translation within 6 m
 // of the boat is logged once per (shaders, buffer): the boat's own draws (and Link's, standing on it).
 static void tides_pick_draw(const Prog *pr, const CmdRec *r, const float bp[3], uint64_t stamp) {
@@ -10470,6 +10485,8 @@ have_pipe:
         float bp[3];
         uint64_t stamp = tides_pick(bp);
         if (stamp) tides_pick_draw(pr, r, bp, stamp);
+        uint64_t ds = tides_drawset();
+        if (ds) tides_drawset_draw(pr, r, ds);
     }
     // fragment textures are bound before deciding the viewport (drw.tex_sc / drw.tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills drw.tex_sc for stage 1).

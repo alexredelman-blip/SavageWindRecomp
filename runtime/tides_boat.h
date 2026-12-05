@@ -65,6 +65,9 @@ typedef struct {
     float sx, sz;          // the swell's slope there along x and z (m per m), to tilt him with it
 } TidesSwim;
 bool tides_swim(TidesSwim *out);
+// (debugging) `boat drawset`: while its window is open (a stamp, 0 when shut) the renderer logs each distinct pair of
+// shaders drawn in the main view, once
+uint64_t tides_drawset(void);
 // The boat's sounds (runtime/tides_sound.c; BOAT_FEEL_SPEC 7), fed once per presented frame by tides_boat_frame
 typedef struct {
     double dt;            // s since the last frame

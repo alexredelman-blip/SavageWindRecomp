@@ -100,6 +100,8 @@ typedef struct {
     double pin_slack;     // m Link may slip from his helm spot before he is put back
     double helm[3];       // the helm spot in the body's own axes (the King of Red Lions: the stern platform by the tiller)
     double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
+    double cam_lag;       // s: the camera trails the bow's turning on a critically damped spring (BFS 6 "slight springy
+                          // lag"; in a steady turn it trails by about cam_lag x the turn rate, then catches up); 0: exact
     double cam_low;       // degrees (the pitch cell: positive looks down): under way the camera eases toward it (BFS 1:
                           // "close to the waterline ... a little upward tilt": below zero, the eye drops below Link's head)
     double cam_low_time;  // s: how slowly it eases there at top speed (0: off); the right stick still moves it
@@ -156,7 +158,7 @@ static Feel feel = {
     .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
-    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
@@ -802,6 +804,9 @@ void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
 // At the helm the camera is carried round with the boat: its eye is turned about its target by what the bow turned since
 // the last frame (the camera cells, runtime/control_cells.c). The right stick still turns it as ever, on top.
 static double cam_heading;
+static double cam_lag_v;    // (the spring's rate, rad/s; cam_heading is the lagged heading the camera has turned to)
+static double g_cam_lag_deg;  // (reported: how far the camera trails the bow, degrees)
+static uint64_t cam_lag_ns;
 static bool cam_have;
 static uint64_t cam_turns;
 static uint64_t cam_low_ns;
@@ -836,12 +841,25 @@ static void camera_follow(void) {
             control_cell_set(&control_cell_camera_pitch, &np);
         }
     }
-    double heading = atan2(bx, bz), d = cam_have ? heading - cam_heading : 0;
-    cam_heading = heading; cam_have = true;
-    if (d > 3.14159265358979) d -= 6.28318530717959;
-    if (d < -3.14159265358979) d += 6.28318530717959;
+    double heading = atan2(bx, bz), err = cam_have ? heading - cam_heading : 0;
+    uint64_t now_l = plat_now_ns();
+    double dt_l = cam_lag_ns ? fmin(0.1, (double)(now_l - cam_lag_ns) * 1e-9) : 0.0;
+    cam_lag_ns = now_l;
+    if (err > 3.14159265358979) err -= 6.28318530717959;
+    if (err < -3.14159265358979) err += 6.28318530717959;
+    if (!cam_have || fabs(err) > 0.6) { cam_heading = heading; cam_lag_v = 0; cam_have = true; g_cam_lag_deg = 0; return; }  // (a jump: not a turn)
+    double d;
+    if (feel.cam_lag > 0.01 && dt_l > 0) {   // (the spring: critically damped, natural rate 2 / cam_lag; stepped in 4 parts)
+        double w = 2.0 / feel.cam_lag, h = dt_l / 4, x = -err;
+        for (int i = 0; i < 4; i++) { double a = -w * w * x - 2.0 * w * cam_lag_v; cam_lag_v += a * h; x += cam_lag_v * h; }
+        d = err + x;   // (the camera's turn this frame: from heading - err to heading + x; x is where it now trails)
+    } else d = err, cam_lag_v = 0;
+    cam_heading += d;
+    if (cam_heading > 3.14159265358979) cam_heading -= 6.28318530717959;
+    if (cam_heading < -3.14159265358979) cam_heading += 6.28318530717959;
+    g_cam_lag_deg = (err - d) * 57.2957795;
     d *= feel.cam_follow;
-    if (fabs(d) < 1e-6 || fabs(d) > 0.2) return;  // (nothing to do, or a jump: not a turn)
+    if (fabs(d) < 1e-6 || fabs(d) > 0.2) return;  // (nothing to do)
     double e[3], t[3];
     if (!control_cell_get(&control_cell_camera_eye, e) || !control_cell_get(&control_cell_camera_target, t)) return;
     double dx = e[0] - t[0], dz = e[2] - t[2], c = cos(d), sn = sin(d);
@@ -1007,7 +1025,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
 #define K(n) {#n, offsetof(Feel, n)}
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
-    K(cam_follow), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
+    K(cam_follow), K(cam_lag), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
     K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
@@ -1145,6 +1163,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_num(r, "fill", g_fill);
         control_field_num(r, "wind_deg", feel.wind_deg); control_field_num(r, "wind_set", g_wind_set_n);
         control_field_num(r, "speed_want", g_want_prev);
+        control_field_num(r, "cam_lag_deg", g_cam_lag_deg);
         control_field_bool(r, "swimming", g_swim_now); control_field_num(r, "swim_dy", g_swim_dy * g_swim_w);
         control_field_num(r, "swim_t", waves.n ? wave_time() : -2); control_field_num(r, "swim_waves", waves.n);
         control_field_num(r, "swim_k", depth_k(p[0], p[2])); control_field_num(r, "swim_y", p[1]);  // (what the stick asks, the wind's share in: before the wind catch's surge)

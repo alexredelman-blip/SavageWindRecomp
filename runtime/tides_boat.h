@@ -64,6 +64,7 @@ typedef struct {
     double speed, top;    // m/s along the bow; top speed
     bool fill_started;    // the wind catch began this frame
     double rocking;       // rad/s: how fast the hull turns (roll, pitch, yaw)
-    double wind_gain, sail_gain;  // the feel keys snd_wind, snd_sail
+    double heave;         // m/s: the hull's vertical speed (negative: dropping into a trough)
+    double wind_gain, sail_gain, spray_gain;  // the feel keys snd_wind, snd_sail, snd_spray
 } TidesSoundState;
 void tides_sound_frame(const TidesSoundState *st);

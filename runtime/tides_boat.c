@@ -131,6 +131,7 @@ typedef struct {
     double fill_kick;     // m/s2: the speed's rate at the moment the sail fills (the spring starts at rest otherwise: no punch)
     double snd_wind;      // the wind rush's level (0: off; BFS 7, runtime/tides_sound.c: BotW's own field wind)
     double snd_sail;      // the sail's flaps and creaks' level (0: off; the sail raft's own sounds)
+    double snd_spray;     // the spray's level (0: off; a churn under the wind at speed, louder as the hull drops)
     double cam_push;      // m: the camera eased this far toward Link at the pulse's height (default 0: the game holds its orbit
                           // distance, so the push only flickered a few cm a frame: MEASURED, spike W3_NOTES 57)
     // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3; a stand-in pose made by the renderer, tides_boat.h TidesSeat)
@@ -149,7 +150,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .snd_wind = 2.0, .snd_sail = 0.8,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
 };
 
@@ -899,10 +900,11 @@ static void sound_frame(void) {
     pthread_mutex_lock(&lock);
     st.speed = stats.last_v; st.top = feel.top_speed;
     st.rocking = sqrt(pose.ang[0] * pose.ang[0] + pose.ang[1] * pose.ang[1] + pose.ang[2] * pose.ang[2]);
+    st.heave = pose.vel[1];
     pthread_mutex_unlock(&lock);
     st.active = atomic_load_explicit(&helm, memory_order_relaxed) && g_body != 0;
     st.fill_started = g_fill > 0.9 && prev_fill <= 0.9; prev_fill = g_fill;
-    st.wind_gain = feel.snd_wind; st.sail_gain = feel.snd_sail;
+    st.wind_gain = feel.snd_wind; st.sail_gain = feel.snd_sail; st.spray_gain = feel.snd_spray;
     tides_sound_frame(&st);
 }
 
@@ -939,7 +941,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(snd_wind), K(snd_sail), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},

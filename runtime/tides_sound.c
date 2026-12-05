@@ -3,6 +3,8 @@
 // (achievements_bars.c); nothing of the game ships with this code. Without them, silence.
 //   the wind: MainFieldEnv's FieldWind_MidPitch, looped (a crossfade over the seam), louder and with the high-pitched
 //     one mixed in as the boat goes faster;
+//   the spray: WaterObjSound's SplashSmall02 (a sustained churn), looped under the wind from 30% of top speed, louder as
+//     the hull drops into a trough (the slap);
 //   the sail: Obj_RaftWoodSail's flaps (the sail raft's own) when the sail fills (the wind catch) and now and then at
 //     speed; its creaks now and then while the boat moves or rocks.
 // Silent in menus, events and talks, at the game's master volume. SAVAGEWIND_NO_AUDIO turns it off, as the rest.
@@ -20,11 +22,11 @@
 int16_t *ach_bars_sound(const uint8_t *b, size_t n, const char *name, int *rate, size_t *count);
 
 typedef struct { int16_t *pcm; size_t n; int rate; } Clip;
-static Clip wind_mid, wind_high, flaps[3], creaks[4];
+static Clip wind_mid, wind_high, flaps[3], creaks[4], splash, water, splash_big;
 static SDL_AudioStream *s_wind, *s_fx;
 static bool tried, ready;
-static size_t pos_mid, pos_high;
-static float g_mid, g_high;  // the wind's two gains as last fed
+static size_t pos_mid, pos_high, pos_spray;
+static float g_mid, g_high, g_spray;  // the loops' gains as last fed
 static double next_flap, next_creak, now_s;
 static uint32_t rnd = 0x9e3779b9u;
 static double frand(void) { rnd ^= rnd << 13; rnd ^= rnd >> 17; rnd ^= rnd << 5; return (rnd & 0xffffff) / 16777216.0; }
@@ -76,13 +78,16 @@ static void open_once(void) {
     for (int i = 0; i < 3; i++) clip(b, n, fl[i], &flaps[i]);
     for (int i = 0; i < 4; i++) clip(b, n, cr[i], &creaks[i]);
     free(b);
+    b = read_bank("WaterObjSound.bars", &n); clip(b, n, "WaterObjSound_SplashSmall02", &splash); clip(b, n, "WaterObjSound_SplashHuge01", &splash_big); free(b);
+    b = read_bank("WaterSurface.bars", &n); clip(b, n, "WaterSurface_Move02", &water); free(b);
     if (!w || wind_mid.rate != wind_high.rate) { SDL_Log("[tides] the boat's wind sounds were not found: silent"); return; }
     make_loop(&wind_mid); make_loop(&wind_high);
+    if (splash.pcm && splash.rate == wind_mid.rate) make_loop(&splash); else { free(splash.pcm); splash.pcm = NULL; }
     const char *dump = getenv("SAVAGEWIND_TIDES_SOUND_DUMP");  // (testing: the clips as WAV files in that folder; game-derived)
     if (dump && *dump) {
-        const Clip *all[] = {&wind_mid, &wind_high, &flaps[0], &flaps[1], &flaps[2], &creaks[0], &creaks[1], &creaks[2], &creaks[3]};
-        static const char *const nm[] = {"wind_mid", "wind_high", "flap1", "flap2", "flap3", "creak1", "creak2", "creak3", "creak4"};
-        for (int i = 0; i < 9; i++) {
+        const Clip *all[] = {&wind_mid, &wind_high, &flaps[0], &flaps[1], &flaps[2], &creaks[0], &creaks[1], &creaks[2], &creaks[3], &splash, &splash_big, &water};
+        static const char *const nm[] = {"wind_mid", "wind_high", "flap1", "flap2", "flap3", "creak1", "creak2", "creak3", "creak4", "splash", "splash_big", "water"};
+        for (int i = 0; i < 12; i++) {
             if (!all[i]->pcm) continue;
             char p[1024]; snprintf(p, sizeof p, "%s/%s.wav", dump, nm[i]);
             FILE *f = fopen(p, "wb");
@@ -105,23 +110,24 @@ static void open_once(void) {
         if (s_fx) SDL_ResumeAudioStreamDevice(s_fx);
     }
     ready = s_wind != NULL;
-    SDL_Log("[tides] the boat's sounds: wind %s, flaps %s, creaks %s", ready ? "on" : "off", flaps[0].pcm ? "on" : "off", creaks[0].pcm ? "on" : "off");
+    SDL_Log("[tides] the boat's sounds: wind %s, spray %s, flaps %s, creaks %s", ready ? "on" : "off", splash.pcm ? "on" : "off", flaps[0].pcm ? "on" : "off", creaks[0].pcm ? "on" : "off");
 }
 
-// 50 ms more of the two wind loops, each ramped from its last gain to its new one (no zipper noise)
-static void feed_wind(float mid, float high) {
+// 50 ms more of the loops (wind mid, wind high, spray), each ramped from its last gain to its new one (no zipper noise)
+static void feed_wind(float mid, float high, float spray) {
     size_t k = (size_t)(wind_mid.rate * 0.05);
     int16_t out[4096];
     if (k > 4096) k = 4096;
     for (size_t i = 0; i < k; i++) {
         float a = (float)i / (float)k;
-        float gm = g_mid + (mid - g_mid) * a, gh = g_high + (high - g_high) * a;
-        float v = wind_mid.pcm[pos_mid] * gm + wind_high.pcm[pos_high] * gh;
+        float gm = g_mid + (mid - g_mid) * a, gh = g_high + (high - g_high) * a, gs = g_spray + (spray - g_spray) * a;
+        float v = wind_mid.pcm[pos_mid] * gm + wind_high.pcm[pos_high] * gh + (splash.pcm ? splash.pcm[pos_spray] * gs : 0.0f);
+        if (splash.pcm && ++pos_spray >= splash.n) pos_spray = 0;
         out[i] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
         if (++pos_mid >= wind_mid.n) pos_mid = 0;
         if (++pos_high >= wind_high.n) pos_high = 0;
     }
-    g_mid = mid, g_high = high;
+    g_mid = mid, g_high = high, g_spray = spray;
     SDL_PutAudioStreamData(s_wind, out, (int)(k * sizeof *out));
 }
 
@@ -147,8 +153,11 @@ void tides_sound_frame(const TidesSoundState *st) {
     // the wind: from a whisper at rest to full at top speed, the high pitch coming in over half speed
     float mid = quiet ? 0.0f : (float)(vol * st->wind_gain * (0.08 + 0.92 * pow(sp, 1.3)));
     float high = quiet ? 0.0f : (float)(vol * st->wind_gain * 0.8 * fmax(0.0, (sp - 0.5) / 0.5));
+    // the spray: from 30% of top speed, louder as the hull drops (its downward speed up to 1.5 m/s doubles it)
+    double drop = fmin(1.0, fmax(0.0, -st->heave / 1.5));
+    float spray = quiet ? 0.0f : (float)(vol * st->spray_gain * 0.3 * pow(fmax(0.0, (sp - 0.3) / 0.7), 1.5) * (0.6 + 0.8 * drop));
     int need = (int)(wind_mid.rate * 0.15 * sizeof(int16_t));
-    for (int guard = 0; guard < 6 && SDL_GetAudioStreamQueued(s_wind) < need; guard++) feed_wind(mid, high);
+    for (int guard = 0; guard < 6 && SDL_GetAudioStreamQueued(s_wind) < need; guard++) feed_wind(mid, high, spray);
     if (quiet) return;
     // the sail: a flap when it fills (the wind catch), and now and then at speed; a creak now and then while moving
     if (st->fill_started) { play_fx(&flaps[(int)(frand() * 3) % 3], (float)(vol * st->sail_gain)); next_flap = now_s + 2.0 + 3.0 * frand(); }

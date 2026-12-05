@@ -5283,6 +5283,27 @@ static void ts_rot(const float ax[3], float ang, const float pv[3], float o[3][4
         o[r][3] = pv[r] - (R[r][0] * pv[0] + R[r][1] * pv[1] + R[r][2] * pv[2]);
     }
 }
+// a rotation's share e of the way from none (axis and angle; half a turn too)
+static void ts_rot_part(const float A[3][3], float e, float O[3][3]) {
+    float c = (A[0][0] + A[1][1] + A[2][2] - 1) * 0.5f;
+    c = c < -1 ? -1 : c > 1 ? 1 : c;
+    float ang = acosf(c), ax[3] = {A[2][1] - A[1][2], A[0][2] - A[2][0], A[1][0] - A[0][1]};
+    float n = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+    if (n < 1e-4f) {
+        if (ang < 1.0f) { for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) O[r][k] = r == k ? 1.0f : 0.0f; return; }
+        int best = 0; float bn = -1;  // (half a turn: the axis is a column of A + I)
+        for (int k = 0; k < 3; k++) {
+            float v[3] = {A[0][k] + (k == 0), A[1][k] + (k == 1), A[2][k] + (k == 2)}, m = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if (m > bn) { bn = m; best = k; }
+        }
+        float v[3] = {A[0][best] + (best == 0), A[1][best] + (best == 1), A[2][best] + (best == 2)};
+        n = sqrtf(bn); ax[0] = v[0], ax[1] = v[1], ax[2] = v[2];
+    }
+    for (int i = 0; i < 3; i++) ax[i] /= n;
+    float zero[3] = {0, 0, 0}, M[3][4];
+    ts_rot(ax, ang * e, zero, M);
+    for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) O[r][k] = M[r][k];
+}
 static float ts_facing[3][3];  // his body's own axes (its Waist matrix's rotation), kept for the palettes drawn without it
 static bool ts_have_facing;
 static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
@@ -5308,12 +5329,16 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     L[0] = U[1] * F[2] - U[2] * F[1]; L[1] = U[2] * F[0] - U[0] * F[2]; L[2] = U[0] * F[1] - U[1] * F[0];
     float T[3][3] = {{L[0], U[0], F[0]}, {L[1], U[1], F[1]}, {L[2], U[2], F[2]}}, A[3][3];  // columns: the boat's
     for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) A[r][c] = T[r][0] * ts_facing[c][0] + T[r][1] * ts_facing[c][1] + T[r][2] * ts_facing[c][2];
-    float now[3], up[3][4];
+    float now[3], up[3][4], e = s.w < 0 ? 0 : s.w > 1 ? 1 : s.w, tg[3];
+    e = e * e * (3 - 2 * e);  // (sitting down and standing up: eased)
+    if (e < 1) { float P[3][3]; ts_rot_part(A, e, P); memcpy(A, P, sizeof A); }
     for (int i = 0; i < 3; i++) now[i] = s.link[i] + 0.994f * yl[i];  // (his Waist joint: 0.994 m up in the bind pose)
+    for (int i = 0; i < 3; i++) tg[i] = now[i] + (s.target[i] - now[i]) * e;
     for (int r = 0; r < 3; r++) {
         for (int c = 0; c < 3; c++) up[r][c] = A[r][c];
-        up[r][3] = s.target[r] - (A[r][0] * now[0] + A[r][1] * now[1] + A[r][2] * now[2]);
+        up[r][3] = tg[r] - (A[r][0] * now[0] + A[r][1] * now[1] + A[r][2] * now[2]);
     }
+    s.hip *= e; s.knee *= e;
     static float buf[0x4000 / 4];
     uint64_t nb = size < sizeof buf ? size : sizeof buf;
     memcpy(buf, g, nb);

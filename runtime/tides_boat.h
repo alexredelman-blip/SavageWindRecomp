@@ -51,5 +51,6 @@ typedef struct {
     float target[3];       // where his Waist joint goes (world): the bench
     float fwd[3], up[3];   // the boat's bow and up (world)
     float hip, knee;       // radians: the thighs swung forward from hanging; the knees bent back from straight
+    float w;               // 0..1: how far he has sat down (sitting down takes 0.45 s, standing up 0.3 s)
 } TidesSeat;
 bool tides_seat(TidesSeat *out);

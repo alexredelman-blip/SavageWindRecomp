@@ -756,8 +756,16 @@ bool tides_seat(TidesSeat *out) {
     *out = g_seat[c];
     return true;
 }
-static void seat_publish(const double p[3]) {
-    if (!p || feel.seat < 0.5) { atomic_store_explicit(&g_seat_cur, -1, memory_order_release); return; }
+static double g_seat_w;          // how far he has sat down (0..1)
+static uint64_t g_seat_ns;
+static void seat_publish(const double p[3], bool sitting) {
+    uint64_t now = plat_now_ns();
+    double dt = g_seat_ns ? (double)(now - g_seat_ns) * 1e-9 : 0.0;
+    g_seat_ns = now;
+    if (dt > 0.1) dt = 0.1;
+    if (sitting && feel.seat >= 0.5) g_seat_w = fmin(1.0, g_seat_w + dt / 0.45);
+    else g_seat_w = fmax(0.0, g_seat_w - dt / 0.30);
+    if (!p || g_seat_w <= 0.0) { atomic_store_explicit(&g_seat_cur, -1, memory_order_release); return; }
     int n = atomic_load_explicit(&g_seat_cur, memory_order_relaxed) == 0 ? 1 : 0;
     TidesSeat *s = &g_seat[n];
     pthread_mutex_lock(&lock);
@@ -768,17 +776,22 @@ static void seat_publish(const double p[3]) {
     }
     pthread_mutex_unlock(&lock);
     s->hip = (float)(feel.seat_hip * 0.017453292519943295); s->knee = (float)(feel.seat_knee * 0.017453292519943295);
+    s->w = (float)g_seat_w;
     atomic_store_explicit(&g_seat_cur, n, memory_order_release);
 }
 
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
 void tides_boat_frame(void) {
     prompt_frame();
-    if (!atomic_load_explicit(&helm, memory_order_relaxed)) { cam_have = false; seat_publish(NULL); return; }
     double l[3], p[3];
-    if (!link_local(l, p)) { seat_publish(NULL); return; }
-    if (!by_deck(l)) { seat_publish(NULL); tides_boat_helm_set(false); return; }
-    seat_publish(p);
+    if (!atomic_load_explicit(&helm, memory_order_relaxed)) {  // (standing up: the last 0.3 s of the seat, where he is now)
+        cam_have = false;
+        seat_publish(g_seat_w > 0.0 && link_local(l, p) ? p : NULL, false);
+        return;
+    }
+    if (!link_local(l, p)) { seat_publish(NULL, false); return; }
+    if (!by_deck(l)) { seat_publish(p, false); tides_boat_helm_set(false); return; }
+    seat_publish(p, true);
     camera_follow();
     double dx = l[0] - helm_local[0], dz = l[2] - helm_local[2];
     if (feel.pin_slack <= 0 || dx * dx + dz * dz <= feel.pin_slack * feel.pin_slack) return;

@@ -130,6 +130,9 @@ typedef struct {
     double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
     double wind_speed;    // m/s
     double wind_world;    // 1: the game's own world wind is set to it every frame (P2 probe: grass, flags, the glider)
+    double prompt_deck;   // 1: the Ride prompt only while Link stands on the deck (the data's box reaches 2.2 m out into
+                          // the water; a swimmer beside the boat was once shown it); 0 (default): the data's box (W3_NOTES 71:
+                          // not seen again at 1.2 to 2.6 m off the middle)
     double wind_turn_time;  // s: a new wind turns in over about three times this (D-204 ruling 3: "builds over about a second")
     double wind_rune;     // 1: a stand-in for the Slate's wind rune (not offered yet, W3_NOTES 54.6): at the helm, D-pad up
                           // turns the wind to where the camera looks (any of 360 degrees), the world's with it, with a gust
@@ -165,7 +168,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .fov_kick = 6.0, .fov_fill = 2.0, .fov_time = 0.8, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .prompt_deck = 0.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
 };
 
@@ -720,8 +723,10 @@ static void prompt_frame(void) {
         return;
     }
     bool on = atomic_load(&helm);
+    double ll[3], lp[3];
+    bool deck = feel.prompt_deck < 0.5 || (link_local(ll, lp) && on_deck(ll));
     for (int i = 0; i < 2; i++) {
-        float x = 0, y = 0, want = (i == 0) == on ? PROMPT_OFF : PROMPT_BOX[i][0][1];
+        float x = 0, y = 0, want = (i == 0) == on || (i == 0 && !deck) ? PROMPT_OFF : PROMPT_BOX[i][0][1];
         if (!prompt.at[i]) continue;
         if (!control_mem_peek(prompt.at[i], &x, 4) || fabsf(x - PROMPT_BOX[i][0][0]) > 0.0002f) {  // (no longer the box: look again)
             prompt.state = 0; prompt.at[0] = prompt.at[1] = 0; prompt.tries = 0; prompt.wait_until = now + 2000000000ull;
@@ -1084,7 +1089,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_lag), K(fov_kick), K(fov_fill), K(fov_time), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},

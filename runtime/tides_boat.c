@@ -110,6 +110,10 @@ typedef struct {
     double ride_tilt;     // share of the water's tilt the hull takes (1: all; less: the hull bridges the short waves)
     double ride_i_time;   // s: the height's steady error (the game's own gravity and buoyancy inside each step: about
                           // 0.13 m low, MEASURED) is trimmed out with this time (0: no trim)
+    // the wind our shaders blow the sail, pennant and streamer with (BOAT_FEEL_SPEC 5 Dec item 4). Not the game's own
+    // weather wind yet, and it does not push the boat: one steady wind until the wind rune sets it (item 8)
+    double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
+    double wind_speed;    // m/s
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -118,7 +122,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .wind_deg = 60.0, .wind_speed = 5.0,
 };
 
 // ---- state
@@ -147,7 +151,7 @@ static uint64_t pins;
 static _Atomic bool helm_paused;        // at the helm, but the game is not in play (a menu, an event, a dialogue): no steering
 
 // ---- for our shaders (tides_shader_block): two copies, the reader takes the one last finished
-static float g_block[2][16];
+static float g_block[2][20];
 static _Atomic int g_block_cur;
 static _Atomic uint32_t g_clock_bits;  // the sea's wave clock as last noted by the renderer (float bits)
 #define TRAIL_EVERY 0.5                // s of game time between two samples of the wake's path
@@ -164,12 +168,12 @@ void tides_note_clock(float clock) {
 static float clock_now(void) {
     uint32_t b = atomic_load_explicit(&g_clock_bits, memory_order_relaxed); float c; memcpy(&c, &b, 4); return c;
 }
-void tides_shader_block(float out[16]) {
-    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 16 * sizeof(float));
+void tides_shader_block(float out[20]) {
+    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 20 * sizeof(float));
 }
-static void publish(const float b[16]) {
+static void publish(const float b[20]) {
     int n = 1 - atomic_load_explicit(&g_block_cur, memory_order_relaxed);
-    memcpy(g_block[n], b, 16 * sizeof(float));
+    memcpy(g_block[n], b, 20 * sizeof(float));
     atomic_store_explicit(&g_block_cur, n, memory_order_release);
 }
 // The wake's path: the body centre every TRAIL_EVERY s; `back` samples ago (the oldest kept, or now, when there are fewer)
@@ -407,7 +411,7 @@ void tides_boat_step(uint64_t world, float ratio) {
         LOG("[boat] the raft is gone\n");
         g_body = g_world = 0; pose.ok = false; g_speed = g_speed_vel = g_turn = g_turn_vel = g_set_x = g_set_z = 0; g_moored = false;
         atomic_store(&helm, false);
-        float none[16] = {0}; publish(none); trail_n = trail_i = 0;  // (our shaders: no boat)
+        float none[20] = {0}; publish(none); trail_n = trail_i = 0;  // (our shaders: no boat)
     }
     if (!g_body) {
         uint64_t b = find_raft(world);
@@ -448,8 +452,10 @@ void tides_boat_step(uint64_t world, float ratio) {
     // for our shaders: where the boat is, where it points, how fast, the sea's clock, and its path (the wake)
     trail_note(pos, dt);
     {
-        float b[16] = {pos[0], pos[1], pos[2], 1.0f, (float)bx, (float)bz, (float)v_fwd, clock_now()};
+        float b[20] = {pos[0], pos[1], pos[2], 1.0f, (float)bx, (float)bz, (float)v_fwd, clock_now()};
         for (int i = 0; i < 4; i++) trail_at((int)(1.5 * (i + 1) / TRAIL_EVERY + 0.5), pos, &b[8 + 2 * i], &b[9 + 2 * i]);
+        double wr = feel.wind_deg * 0.017453292519943295;  // (the wind: the way it blows, its speed, and the sail's height)
+        b[16] = (float)sin(wr), b[17] = (float)cos(wr), b[18] = (float)feel.wind_speed, b[19] = (float)g_sail;
         publish(b);
     }
 
@@ -761,12 +767,30 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time),
+    K(wind_deg), K(wind_speed),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
 #undef K
 };
+static _Atomic uint64_t g_pick_until;  // (boat pick) until when the renderer logs the boat's draws
+uint64_t tides_pick(float pos[3]) {
+    uint64_t u = atomic_load_explicit(&g_pick_until, memory_order_relaxed);
+    if (!u) return 0;
+    if (plat_now_ns() > u) { atomic_store(&g_pick_until, 0); return 0; }
+    float b[20];
+    tides_shader_block(b);
+    if (b[3] < 0.5f) return 0;
+    pos[0] = b[0], pos[1] = b[1], pos[2] = b[2];
+    return u;
+}
+
 static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if (argc == 2 && !strcmp(argv[1], "pick")) {
+        atomic_store(&g_pick_until, plat_now_ns() + 2000000000ull);
+        control_field_str(r, "status", "picking: 2 s of the boat's draws, as [boat pick] lines in the log");
+        return;
+    }
     if (argc == 3 && !strcmp(argv[1], "helm") && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
         bool want = !strcmp(argv[2], "on");
         if (tides_boat_helm_set(want) != want) { control_fail(r, "Link is not on the raft's deck"); return; }
@@ -838,7 +862,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
 
 void tides_boat_control_init(void) {
     static const ControlCmd cmds[] = {
-        {"boat", "[helm on|off | <name> <number> | feel | stats reset]",
+        {"boat", "[helm on|off | <name> <number> | feel | stats reset | pick]",
          "Tides: the raft's place, heading, speed and turn rate, the helm, its tuning and the smoothness figures", cmd_boat},
     };
     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));

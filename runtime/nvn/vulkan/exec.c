@@ -3323,6 +3323,36 @@ static uint64_t text_hash(const char *s) {
     }
     return h;
 }
+// (Tides boat, debugging) `boat pick`: a draw whose vertex constants hold a 3 x 4 matrix with its translation within 6 m
+// of the boat is logged once per (shaders, buffer): the boat's own draws (and Link's, standing on it).
+static void tides_pick_draw(const Prog *pr, const CmdRec *r, const float bp[3], uint64_t stamp) {
+    static struct { uint64_t vs, fs; int b, x, y, z; } seen[128];
+    static int nseen;
+    static uint64_t last;
+    if (stamp != last) { last = stamp; nseen = 0; }
+    uint64_t vs = pr->vi && pr->vi->msl ? text_hash(pr->vi->msl) : 0, fs = pr->fi && pr->fi->msl ? text_hash(pr->fi->msl) : 0;
+    if (st.viewport[0][2] < 100) return;  // (not the shade's 64 x 64 cube passes)
+    for (int b = 0; b < 18; b++) {
+        Range u = st.ubuf[0][b];
+        if (b == 7) continue;  // (binding 10: a block every draw shares, with a point at the boat)
+        if (u.addr < GUEST_LO || !u.size || u.addr + u.size > GUEST_HI) continue;
+        uint32_t n = (uint32_t)(u.size > 0x2000 ? 0x2000 : u.size) / 4;
+        const float *f = (const float *)(uintptr_t)u.addr;
+        for (uint32_t k = 3; k + 8 < n; k++) {
+            if (!(fabsf(f[k] - bp[0]) < 6.0f && fabsf(f[k + 4] - bp[1]) < 6.0f && fabsf(f[k + 8] - bp[2]) < 6.0f)) continue;
+            int qx = (int)lrintf(f[k] * 10), qy = (int)lrintf(f[k + 4] * 10), qz = (int)lrintf(f[k + 8] * 10);
+            int i = 0;
+            while (i < nseen && !(seen[i].vs == vs && seen[i].fs == fs && seen[i].b == b && seen[i].x == qx && seen[i].y == qy && seen[i].z == qz)) i++;
+            if (i == nseen && nseen < 128) {
+                seen[nseen].vs = vs, seen[nseen].fs = fs, seen[nseen].b = b, seen[nseen].x = qx, seen[nseen].y = qy, seen[nseen].z = qz, nseen++;
+                LOG("[boat pick] vs %016llx fs %016llx: ubo %d +0x%x (of 0x%llx) at %.2f %.2f %.2f; x %llu %llu %llu; viewport %.0f %.0f\n",
+                    (unsigned long long)vs, (unsigned long long)fs, b, (unsigned)k * 4, (unsigned long long)u.size, f[k], f[k + 4], f[k + 8],
+                    (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2], st.viewport[0][2], st.viewport[0][3]);
+            }
+            break;
+        }
+    }
+}
 static char *swap_source(const ShaderInfo *si, int stage) {
     static const char *dir;
     static int init;
@@ -8162,9 +8192,9 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
     if (p->has_tint[set]) {
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 19,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        // (Tides water W4) the tint's 8 floats, then the boat's 16 for our own shaders (tides_shader_block): translated
+        // (Tides water W4) the tint's 8 floats, then the boat's 20 for our own shaders (tides_shader_block): translated
         // shaders declare `vec4 ltint[2]` and read the first 32 bytes only
-        float blk[24];
+        float blk[28];
         if (tint) memcpy(blk, tint, 8 * sizeof(float));
         else memset(blk, 0, 8 * sizeof(float));
         tides_shader_block(blk + 8);
@@ -10268,6 +10298,11 @@ have_pipe:
             memcpy(&c, (const void *)(uintptr_t)(cr.addr + 0x250), sizeof c);
             if (isfinite(c)) tides_note_clock(c);
         }
+    }
+    {   // (Tides boat, debugging) `boat pick`
+        float bp[3];
+        uint64_t stamp = tides_pick(bp);
+        if (stamp) tides_pick_draw(pr, r, bp, stamp);
     }
     // fragment textures are bound before deciding the viewport (drw.tex_sc / drw.tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills drw.tex_sc for stage 1).

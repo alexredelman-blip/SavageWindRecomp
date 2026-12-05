@@ -183,7 +183,12 @@ static bool list_read(void) {
         if (!byml_at(&b, actors, i, &t, &a, NULL)) break;
         if (t != BYML_DICT) continue;
         const char *actor = byml_get_str(&b, a, "name"), *profile = byml_get_str(&b, a, "profile");
-        if (!actor || !profile || !has_tag(&b, a, can_get) || has_tag(&b, a, important) || has_tag(&b, a, cooked) ||
+        // (Tides P2, testing: SAVAGEWIND_TIDES_RUNES lets the Slate's runes through, PlayerItem key items, so the playtest's
+        // Slate can be given the amiibo rune the wind rune lives in)
+        static int runes = -1;
+        if (runes < 0) runes = getenv("SAVAGEWIND_TIDES_RUNES") != NULL;
+        bool rune = runes && profile && !strcmp(profile, "PlayerItem") && actor && !strncmp(actor, "Obj_", 4);
+        if (!actor || !profile || !has_tag(&b, a, can_get) || (has_tag(&b, a, important) && !rune) || has_tag(&b, a, cooked) ||
             has_tag(&b, a, rupee))
             continue;
         // The One-Hit Obliterator belongs to one quest: outside it, Link can't put it away and it drains his hearts (#652)
@@ -191,6 +196,7 @@ static bool list_read(void) {
         int cat = -1;
         for (size_t p = 0; p < sizeof profiles / sizeof *profiles; p++)
             if (!strcmp(profile, profiles[p].profile)) cat = profiles[p].cat;
+        if (rune) cat = ITEMCAT_MATERIAL;  // (one of a kind: not stacked, below)
         if (cat < 0 || (cat == ITEMCAT_ARROW && !has_tag(&b, a, arrow))) continue;
         if (cat == ITEMCAT_MATERIAL && !strncmp(actor, "Obj_", 4) && strstr(actor, "Arrow")) cat = ITEMCAT_ARROW;  // (bundles: Obj_AncientArrow_C_01)
         const char *name = msg_name(actor);

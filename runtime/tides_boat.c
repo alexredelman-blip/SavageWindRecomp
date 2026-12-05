@@ -108,6 +108,9 @@ typedef struct {
     double ride_span_x;   // m: where the water's height is read, ahead of and behind the centre
     double ride_span_z;   // m: ... and to each side
     double ride_tilt;     // share of the water's tilt the hull takes (1: all; less: the hull bridges the short waves)
+    double ride_lean;     // degrees of lean into a turn per m/s2 of the turn's sideways pull (speed x turn rate; BFS 5)
+    double ride_lean_max; // degrees: at most
+    double ride_lift;     // degrees: the bow lifts this much at top speed (BFS 5: "bow lifting a little at speed")
     double ride_i_time;   // s: the height's steady error (the game's own gravity and buoyancy inside each step: about
                           // 0.13 m low, MEASURED) is trimmed out with this time (0: no trim)
     // the wind our shaders blow the sail, pennant and streamer with (BOAT_FEEL_SPEC 5 Dec item 4). Not the game's own
@@ -127,7 +130,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .wind_deg = 60.0, .wind_speed = 5.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0,
 };
 
@@ -484,6 +487,15 @@ void tides_boat_step(uint64_t world, float ratio) {
         double k = feel.ride_tilt * feel.ride;
         double gx = (s_x * bx + s_z * bz) * k, gz = (s_x * bz - s_z * bx) * k;
         double nl = sqrt(gx * gx + 1.0 + gz * gz), n[3] = {-gx / nl, 1.0 / nl, -gz / nl};
+        {   // the lean into a turn (toward its inside: the left, (bz, 0, -bx), for a positive yaw rate) and the bow's lift
+            double lmax = feel.ride_lean_max * 0.017453292519943295;
+            double lean = fmax(-lmax, fmin(lmax, feel.ride_lean * 0.017453292519943295 * av[1] * v_fwd));
+            double lift = feel.ride_lift * 0.017453292519943295 * fmax(0.0, fmin(1.0, v_fwd / fmax(feel.top_speed, 0.1)));
+            double tl = tan(lean) * feel.ride, tf = tan(lift) * feel.ride;
+            n[0] += bz * tl - bx * tf; n[2] += -bx * tl - bz * tf;
+            double nn = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            for (int i = 0; i < 3; i++) n[i] /= nn;
+        }
         double u[3] = {rot[1][0], rot[1][1], rot[1][2]};  // the body's up axis in the world
         double tr = fmax(feel.ride_time_r, 0.02);
         ride_wx = (u[1] * n[2] - u[2] * n[1]) / tr;
@@ -810,7 +822,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
-    K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time),
+    K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
     K(wind_deg), K(wind_speed), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},

@@ -103,6 +103,8 @@ typedef struct {
     double cam_low;       // degrees (the pitch cell: positive looks down): under way the camera eases toward it (BFS 1:
                           // "close to the waterline ... a little upward tilt": below zero, the eye drops below Link's head)
     double cam_low_time;  // s: how slowly it eases there at top speed (0: off); the right stick still moves it
+    double cam_shake;     // degrees: at full sail the low camera's pitch wobbles this much, smoothly (BFS 6: "tiny shake at
+                          // full sail, never jittery"; two slow waves, 0.9 and 1.7 Hz, scaled by the speed squared)
     // riding the swell (BOAT_FEEL_SPEC, 5 Dec items 1 and 5): with a wave set loaded (SAVAGEWIND_TIDES_WAVES)
     double ride;          // 0: the game's buoyancy alone (as before), 1: the body follows the waves the screen shows
     double ride_rest;     // m: the body centre's height at rest on still water (measured: 245.008)
@@ -143,7 +145,7 @@ static Feel feel = {
     .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
-    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
@@ -793,8 +795,13 @@ static void camera_follow(void) {
         double dt = cam_low_ns ? fmin(0.1, (double)(now - cam_low_ns) * 1e-9) : 0.0, p[1];
         cam_low_ns = now;
         double sp = fmin(1.0, fmax(0.0, (fabs(v) - 2.0) / fmax(feel.top_speed - 2.0, 0.1)));
+        static double shake_prev;
+        if (sp <= 0) shake_prev = 0;
         if (feel.cam_low_time > 0 && sp > 0 && dt > 0 && control_cell_get(&control_cell_camera_pitch, p)) {
-            double np = p[0] + (feel.cam_low - p[0]) * (1.0 - exp(-dt * sp / feel.cam_low_time));
+            // (the wobble's change this frame goes straight in: through the slow pull it would all but vanish)
+            double ts = (double)now * 1e-9, shake = feel.cam_shake * sp * sp * (0.6 * sin(6.2831853 * 0.9 * ts) + 0.4 * sin(6.2831853 * 1.7 * ts + 1.3));
+            double np = p[0] + (feel.cam_low - p[0]) * (1.0 - exp(-dt * sp / feel.cam_low_time)) + (shake - shake_prev);
+            shake_prev = shake;
             control_cell_set(&control_cell_camera_pitch, &np);
         }
     }
@@ -912,7 +919,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
 #define K(n) {#n, offsetof(Feel, n)}
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
-    K(cam_follow), K(cam_low), K(cam_low_time), K(moor_damp), K(moor_pull), K(moor_max),
+    K(cam_follow), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
     K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)

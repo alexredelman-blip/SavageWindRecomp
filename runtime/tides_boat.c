@@ -44,6 +44,7 @@
 #include "control_cells.h"
 #include "control_mem.h"
 #include "framepace.h"
+#include "game_sites.h"
 #include "hle.h"
 #include "pc_cursor.h"
 #include "rt.h"
@@ -117,6 +118,7 @@ typedef struct {
     // weather wind yet, and it does not push the boat: one steady wind until the wind rune sets it (item 8)
     double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
     double wind_speed;    // m/s
+    double wind_world;    // 1: the game's own world wind is set to it every frame (P2 probe: grass, flags, the glider)
     // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3; a stand-in pose made by the renderer, tides_boat.h TidesSeat)
     double seat;          // 1 on, 0 off (he stands, as before)
     double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up)
@@ -130,7 +132,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0,
 };
 
@@ -792,9 +794,38 @@ static void seat_publish(const double p[3], bool sitting) {
     atomic_store_explicit(&g_seat_cur, n, memory_order_release);
 }
 
+// (P2 probe) the game's own wind set to ours, as ksys::world::Manager::setManualWind does (the BotW decompilation;
+// offsets checked in game against its defaults, spike W3_NOTES 53): a 10-frame manual timer, direction type -1, the
+// direction, the speed, automatic wind off. Renewed every frame while the feel key wind_world is on.
+static bool g_world_wind_on;
+static void world_wind(void) {
+    if (!g_site.world_mgr || (feel.wind_world < 0.5 && !g_world_wind_on)) return;
+    uint64_t wm = 0;
+    if (!control_mem_peek(g_site.world_mgr, &wm, 8) || !wm) return;
+    uint32_t up = 0;
+    if (!control_mem_peek(wm + 0x5c0, &up, 4) || !up) return;  // (the world isn't up yet: as weather.c)
+    if (feel.wind_world < 0.5) {  // (switched off: the game's own wind again, its defaults: automatic, type 0, no timer)
+        int32_t zero = 0; uint8_t one = 1;
+        control_mem_poke(wm + 0x788, &zero, 4); control_mem_poke(wm + 0x78c, &zero, 4); control_mem_poke(wm + 0x7d3, &one, 1);
+        g_world_wind_on = false;
+        return;
+    }
+    g_world_wind_on = true;
+    double wr = feel.wind_deg * 0.017453292519943295;
+    float dir[3] = {(float)sin(wr), 0.0f, (float)cos(wr)}, speed = (float)feel.wind_speed;
+    int32_t timer = 10, type = -1;
+    uint8_t aut = 0;
+    control_mem_poke(wm + 0x724, dir, sizeof dir);
+    control_mem_poke(wm + 0x75c, &speed, 4);
+    control_mem_poke(wm + 0x788, &type, 4);
+    control_mem_poke(wm + 0x78c, &timer, 4);
+    control_mem_poke(wm + 0x7d3, &aut, 1);
+}
+
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
 void tides_boat_frame(void) {
     prompt_frame();
+    world_wind();
     double l[3], p[3];
     if (!atomic_load_explicit(&helm, memory_order_relaxed)) {  // (standing up: the last 0.3 s of the seat, where he is now)
         cam_have = false;
@@ -823,7 +854,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
+    K(wind_deg), K(wind_speed), K(wind_world), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -842,6 +873,22 @@ uint64_t tides_pick(float pos[3]) {
 }
 
 static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if (argc == 4 && !strcmp(argv[1], "wm")) {  // (debugging, the wind: floats of the world manager, ksys::world::Manager)
+        uint64_t wm = 0;
+        unsigned long off = strtoul(argv[2], NULL, 16), n = strtoul(argv[3], NULL, 10);
+        if (!g_site.world_mgr || !control_mem_peek(g_site.world_mgr, &wm, 8) || !wm || n < 1 || n > 64 || off > 0x2000) {
+            control_fail(r, "Usage: boat wm <hex offset> <count 1..64> (no world manager yet?)"); return;
+        }
+        float f[64];
+        if (!control_mem_peek(wm + off, f, n * 4)) { control_fail(r, "not readable"); return; }
+        char buf[64 * 18] = {0}; size_t at = 0;
+        for (unsigned long i = 0; i < n; i++) at += (size_t)snprintf(buf + at, sizeof buf - at, "%s%.6g", i ? " " : "", f[i]);
+        control_field_str(r, "floats", buf);
+        uint32_t u[64]; memcpy(u, f, n * 4); at = 0; buf[0] = 0;
+        for (unsigned long i = 0; i < n; i++) at += (size_t)snprintf(buf + at, sizeof buf - at, "%s%08x", i ? " " : "", u[i]);
+        control_field_str(r, "hex", buf);
+        return;
+    }
     if (argc == 2 && !strcmp(argv[1], "pick")) {
         atomic_store(&g_pick_until, plat_now_ns() + 2000000000ull);
         control_field_str(r, "status", "picking: 2 s of the boat's draws, as [boat pick] lines in the log");

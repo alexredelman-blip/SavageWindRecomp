@@ -100,6 +100,9 @@ typedef struct {
     double pin_slack;     // m Link may slip from his helm spot before he is put back
     double helm[3];       // the helm spot in the body's own axes (the King of Red Lions: the stern platform by the tiller)
     double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
+    double cam_low;       // degrees (the pitch cell: positive looks down): under way the camera eases toward it (BFS 1:
+                          // "close to the waterline ... a little upward tilt": below zero, the eye drops below Link's head)
+    double cam_low_time;  // s: how slowly it eases there at top speed (0: off); the right stick still moves it
     // riding the swell (BOAT_FEEL_SPEC, 5 Dec items 1 and 5): with a wave set loaded (SAVAGEWIND_TIDES_WAVES)
     double ride;          // 0: the game's buoyancy alone (as before), 1: the body follows the waves the screen shows
     double ride_rest;     // m: the body centre's height at rest on still water (measured: 245.008)
@@ -130,7 +133,7 @@ static Feel feel = {
     .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
-    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0,
@@ -742,11 +745,22 @@ void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
 static double cam_heading;
 static bool cam_have;
 static uint64_t cam_turns;
+static uint64_t cam_low_ns;
 static void camera_follow(void) {
     pthread_mutex_lock(&lock);
-    double bx = 0, bz = 0;
+    double bx = 0, bz = 0, v = stats.last_v;
     for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
     pthread_mutex_unlock(&lock);
+    {   // the low camera under way (BFS 1): the pitch pulled toward cam_low, the harder the faster (from 2 m/s to top speed)
+        uint64_t now = plat_now_ns();
+        double dt = cam_low_ns ? fmin(0.1, (double)(now - cam_low_ns) * 1e-9) : 0.0, p[1];
+        cam_low_ns = now;
+        double sp = fmin(1.0, fmax(0.0, (fabs(v) - 2.0) / fmax(feel.top_speed - 2.0, 0.1)));
+        if (feel.cam_low_time > 0 && sp > 0 && dt > 0 && control_cell_get(&control_cell_camera_pitch, p)) {
+            double np = p[0] + (feel.cam_low - p[0]) * (1.0 - exp(-dt * sp / feel.cam_low_time));
+            control_cell_set(&control_cell_camera_pitch, &np);
+        }
+    }
     double heading = atan2(bx, bz), d = cam_have ? heading - cam_heading : 0;
     cam_heading = heading; cam_have = true;
     if (d > 3.14159265358979) d -= 6.28318530717959;
@@ -822,10 +836,12 @@ static void world_wind(void) {
     control_mem_poke(wm + 0x7d3, &aut, 1);
 }
 
+static bool g_camhold_on; static long g_camhold_off; static float g_camhold_v;  // (boat camhold: debugging)
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
 void tides_boat_frame(void) {
     prompt_frame();
     world_wind();
+    if (g_camhold_on) { uint64_t e = control_cell_addr(&control_cell_camera_eye); if (e) control_mem_poke(e + g_camhold_off, &g_camhold_v, 4); }
     double l[3], p[3];
     if (!atomic_load_explicit(&helm, memory_order_relaxed)) {  // (standing up: the last 0.3 s of the seat, where he is now)
         cam_have = false;
@@ -852,7 +868,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
 #define K(n) {#n, offsetof(Feel, n)}
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
-    K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
+    K(cam_follow), K(cam_low), K(cam_low_time), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
     K(wind_deg), K(wind_speed), K(wind_world), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
     {"sail", 0},  // (not in Feel: handled apart)
@@ -873,6 +889,29 @@ uint64_t tides_pick(float pos[3]) {
 }
 
 static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if ((argc == 4 || argc == 3) && !strcmp(argv[1], "camhold")) {  // (debugging: a float held at eye + offset every frame; "off")
+        if (argc == 3) { g_camhold_on = false; return; }
+        g_camhold_off = strtol(argv[2], NULL, 16); g_camhold_v = strtof(argv[3], NULL); g_camhold_on = true;
+        return;
+    }
+    if (argc == 4 && !strcmp(argv[1], "camset")) {  // (debugging: one float at the camera eye's address + a signed hex offset)
+        uint64_t e = control_cell_addr(&control_cell_camera_eye);
+        long off = strtol(argv[2], NULL, 16); char *end; float v = strtof(argv[3], &end);
+        if (!e || off < -0x2000 || off > 0x2000 || *end || !isfinite(v) || !control_mem_poke(e + off, &v, 4)) { control_fail(r, "Usage: boat camset <hex offset> <float>"); return; }
+        control_field_num(r, "set", v);
+        return;
+    }
+    if (argc == 4 && !strcmp(argv[1], "cam")) {  // (debugging, the camera: floats at the camera eye's address + a signed hex offset)
+        uint64_t e = control_cell_addr(&control_cell_camera_eye);
+        long off = strtol(argv[2], NULL, 16); unsigned long n = strtoul(argv[3], NULL, 10);
+        float f[64];
+        if (!e || n < 1 || n > 64 || off < -0x2000 || off > 0x2000 || !control_mem_peek(e + off, f, n * 4)) { control_fail(r, "Usage: boat cam <hex offset> <count 1..64>"); return; }
+        char buf[64 * 18] = {0}; size_t at = 0;
+        for (unsigned long i = 0; i < n; i++) at += (size_t)snprintf(buf + at, sizeof buf - at, "%s%.6g", i ? " " : "", f[i]);
+        control_field_str(r, "floats", buf);
+        control_field_num(r, "eye_addr_low", (double)(e & 0xffffff));
+        return;
+    }
     if (argc == 4 && !strcmp(argv[1], "wm")) {  // (debugging, the wind: floats of the world manager, ksys::world::Manager)
         uint64_t wm = 0;
         unsigned long off = strtoul(argv[2], NULL, 16), n = strtoul(argv[3], NULL, 10);

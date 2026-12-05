@@ -5339,12 +5339,17 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
         up[r][3] = tg[r] - (A[r][0] * now[0] + A[r][1] * now[1] + A[r][2] * now[2]);
     }
     s.hip *= e; s.knee *= e;
+    // his upper body (and what he wears above the hips) leans into a turn about his seat: about his own front, through a
+    // point a little below his Waist joint; turning about his front by a positive angle leans him to his right
+    float zl[3] = {ts_facing[0][2], ts_facing[1][2], ts_facing[2][2]}, piv[3], Rl[3][4], upper[3][4];
+    for (int i = 0; i < 3; i++) piv[i] = now[i] - 0.1f * yl[i];
+    ts_rot(zl, s.lean * e, piv, Rl); ts_mul(up, Rl, upper);
     static float buf[0x4000 / 4];
     uint64_t nb = size < sizeof buf ? size : sizeof buf;
     memcpy(buf, g, nb);
     float (*D)[3][4] = (float (*)[3][4])buf;
     int n = (int)((bound < nb ? bound : nb) / 48);
-    for (int i = 0; i < n; i++) ts_mul(up, S[i], D[i]);
+    for (int i = 0; i < n; i++) ts_mul(!body || i <= 82 || i >= 108 ? upper : up, S[i], D[i]);  // (body: 0..82 Spine_1's tree, 108.. Head)
     if (body && n == 111) {
         float ax[3] = {-xl[0], -xl[1], -xl[2]};  // (turning about it swings a hanging leg forward)
         static const float bind[2][3][3] = {{{0.112f, 0.886f, 0.017f}, {0.112f, 0.466f, 0.017f}, {0.112f, 0.117f, -0.014f}},

@@ -127,6 +127,7 @@ typedef struct {
     double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up)
     double seat_hip;      // degrees: the thighs swung forward from hanging (90: level)
     double seat_knee;     // degrees: the knees bent back from straight
+    double seat_lean;     // degrees: his upper body leans into a turn this much at full rudder (plan AN-N01: the spine, max 18)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -136,7 +137,7 @@ static Feel feel = {
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0,
-    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0,
+    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0,
 };
 
 // ---- state
@@ -785,12 +786,17 @@ bool tides_seat(TidesSeat *out) {
     return true;
 }
 static double g_seat_w;          // how far he has sat down (0..1)
+static double g_seat_lean;       // radians, eased toward the stick's
 static uint64_t g_seat_ns;
 static void seat_publish(const double p[3], bool sitting) {
     uint64_t now = plat_now_ns();
     double dt = g_seat_ns ? (double)(now - g_seat_ns) * 1e-9 : 0.0;
     g_seat_ns = now;
     if (dt > 0.1) dt = 0.1;
+    {   // the lean follows the stick (full right: toward his right), eased over about 0.3 s
+        double want = sitting ? fmax(-1.0, fmin(1.0, atomic_load(&in_x) / 32767.0)) * feel.seat_lean * 0.017453292519943295 : 0.0;
+        g_seat_lean += (want - g_seat_lean) * (1.0 - exp(-dt / 0.3));
+    }
     if (sitting && feel.seat >= 0.5) g_seat_w = fmin(1.0, g_seat_w + dt / 0.45);
     else g_seat_w = fmax(0.0, g_seat_w - dt / 0.30);
     if (!p || g_seat_w <= 0.0) { atomic_store_explicit(&g_seat_cur, -1, memory_order_release); return; }
@@ -805,6 +811,7 @@ static void seat_publish(const double p[3], bool sitting) {
     pthread_mutex_unlock(&lock);
     s->hip = (float)(feel.seat_hip * 0.017453292519943295); s->knee = (float)(feel.seat_knee * 0.017453292519943295);
     s->w = (float)g_seat_w;
+    s->lean = (float)g_seat_lean;
     atomic_store_explicit(&g_seat_cur, n, memory_order_release);
 }
 
@@ -870,7 +877,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
+    K(wind_deg), K(wind_speed), K(wind_world), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -985,6 +992,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     }
     if (link) {
         control_field_num(r, "link_x", l[0]); control_field_num(r, "link_y", l[1]); control_field_num(r, "link_z", l[2]);
+        control_field_num(r, "seat_w", g_seat_w); control_field_num(r, "seat_lean", g_seat_lean * 57.29577951308232);
         control_field_bool(r, "on_deck", pose.ok && on_deck(l));
     }
     control_field_int(r, "pins", (int64_t)pins);

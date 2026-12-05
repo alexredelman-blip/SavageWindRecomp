@@ -42,3 +42,14 @@ void tides_note_clock(float clock);
 // (debugging) `boat pick`: for 2 s the renderer logs the shaders of every draw whose constants hold a matrix standing at
 // the boat (finding the boat's own draws). Nonzero while a pick runs (its stamp), with the boat's place.
 uint64_t tides_pick(float pos[3]);
+// Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3). A stand-in pose until the authored clip (plan AN-N01): the
+// renderer moves the game's own skinning matrices of Link's models (nvn/vulkan/exec.c, tides_seat_patch): his hips onto
+// the bench facing the bow, the thighs forward, the knees bent, the feet flat; everything else on him follows his hips.
+// Filled while Link is at the helm and the feel key `seat` is on; safe from any thread.
+typedef struct {
+    float link[3];         // his root: the game's player position (world)
+    float target[3];       // where his Waist joint goes (world): the bench
+    float fwd[3], up[3];   // the boat's bow and up (world)
+    float hip, knee;       // radians: the thighs swung forward from hanging; the knees bent back from straight
+} TidesSeat;
+bool tides_seat(TidesSeat *out);

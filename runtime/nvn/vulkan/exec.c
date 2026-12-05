@@ -5259,6 +5259,96 @@ static bool sdw_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
 // fragment constant pair (1/w, 1/h) of the gathered texture's size becomes its allocated texel: the same choice in the
 // scaled image's texels. At the game's own size nothing changes. SAVAGEWIND_NO_UPSAMPLE_FIX=1: as before.
 
+// (Tides boat W4, BOAT_FEEL_SPEC 5 Dec item 3) Link seated at the helm, a stand-in pose until the authored clip (plan
+// AN-N01). The vertex shaders of Link's models read a skinning palette (cb6): per matrix the bone's world matrix times
+// its inverse bind matrix (3 rows of 4). Each matrix is multiplied in world space by a move G: for the whole of him, his
+// hips onto the bench facing the bow and tilting with the boat (Gup); for his legs also the hip, knee and ankle turned
+// about their joints in his own axes. His body's palette (111 matrices; Link.sbfres in the player's dump: 108 smooth
+// matrices, then 3 rigid) is told by its size; any other palette whose first matrix stands at his root (an S near the
+// bind pose is about his root's motion) is on him too (hair, gear) and takes Gup alone.
+static void ts_mul(const float a[3][4], const float b[3][4], float o[3][4]) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            o[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + (c == 3 ? a[r][3] : 0.0f);
+}
+static void ts_pt(const float m[3][4], const float p[3], float o[3]) {
+    for (int r = 0; r < 3; r++) o[r] = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3];
+}
+static void ts_rot(const float ax[3], float ang, const float pv[3], float o[3][4]) {  // about the axis through pv
+    float c = cosf(ang), s = sinf(ang), t = 1 - c, x = ax[0], y = ax[1], z = ax[2];
+    float R[3][3] = {{t * x * x + c, t * x * y - s * z, t * x * z + s * y}, {t * x * y + s * z, t * y * y + c, t * y * z - s * x},
+                     {t * x * z - s * y, t * y * z + s * x, t * z * z + c}};
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) o[r][k] = R[r][k];
+        o[r][3] = pv[r] - (R[r][0] * pv[0] + R[r][1] * pv[1] + R[r][2] * pv[2]);
+    }
+}
+static float ts_facing[3][3];  // his body's own axes (its Waist matrix's rotation), kept for the palettes drawn without it
+static bool ts_have_facing;
+static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
+    TidesSeat s;
+    if (!tides_seat(&s) || bound < 48 || size < 48) return false;
+    const float *g = (const float *)(uintptr_t)addr;
+    float dx = g[3] - s.link[0], dy = g[7] - s.link[1], dz = g[11] - s.link[2];
+    if (dx * dx + dz * dz > 0.36f || fabsf(dy) > 1.0f) return false;
+    static struct { uint64_t addr, size, gen, serial, seq; VkDescriptorBufferInfo d; } memo[8];
+    __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
+    uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), seq = vk_pending_seq();
+    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq) { *out = m->d; return true; }
+    bool body = bound == 111 * 48;
+    const float (*S)[3][4] = (const float (*)[3][4])g;
+    if (body) {
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) ts_facing[r][c] = S[83][r][c];  // (Waist)
+        ts_have_facing = true;
+    }
+    if (!ts_have_facing) return false;
+    // his frame: x his left, y up, z his front (the bind pose faces +z, Leg_1_L at +x); the boat's: left, up, bow
+    float xl[3], yl[3], F[3] = {s.fwd[0], s.fwd[1], s.fwd[2]}, U[3] = {s.up[0], s.up[1], s.up[2]}, L[3];
+    for (int i = 0; i < 3; i++) xl[i] = ts_facing[i][0], yl[i] = ts_facing[i][1];
+    L[0] = U[1] * F[2] - U[2] * F[1]; L[1] = U[2] * F[0] - U[0] * F[2]; L[2] = U[0] * F[1] - U[1] * F[0];
+    float T[3][3] = {{L[0], U[0], F[0]}, {L[1], U[1], F[1]}, {L[2], U[2], F[2]}}, A[3][3];  // columns: the boat's
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) A[r][c] = T[r][0] * ts_facing[c][0] + T[r][1] * ts_facing[c][1] + T[r][2] * ts_facing[c][2];
+    float now[3], up[3][4];
+    for (int i = 0; i < 3; i++) now[i] = s.link[i] + 0.994f * yl[i];  // (his Waist joint: 0.994 m up in the bind pose)
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) up[r][c] = A[r][c];
+        up[r][3] = s.target[r] - (A[r][0] * now[0] + A[r][1] * now[1] + A[r][2] * now[2]);
+    }
+    static float buf[0x4000 / 4];
+    uint64_t nb = size < sizeof buf ? size : sizeof buf;
+    memcpy(buf, g, nb);
+    float (*D)[3][4] = (float (*)[3][4])buf;
+    int n = (int)((bound < nb ? bound : nb) / 48);
+    for (int i = 0; i < n; i++) ts_mul(up, S[i], D[i]);
+    if (body && n == 111) {
+        float ax[3] = {-xl[0], -xl[1], -xl[2]};  // (turning about it swings a hanging leg forward)
+        static const float bind[2][3][3] = {{{0.112f, 0.886f, 0.017f}, {0.112f, 0.466f, 0.017f}, {0.112f, 0.117f, -0.014f}},
+                                            {{-0.112f, 0.886f, 0.017f}, {-0.112f, 0.466f, 0.017f}, {-0.112f, 0.117f, -0.014f}}};
+        static const int first[2] = {95, 101};  // Leg_1, Knee, Leg_2, Ankle_Assist, Ankle, Toe (smooth matrices)
+        for (int side = 0; side < 2; side++) {
+            int b = first[side];
+            float hp[3], kn[3], an[3];
+            ts_pt(S[b], bind[side][0], hp); ts_pt(S[b + 2], bind[side][1], kn); ts_pt(S[b + 4], bind[side][2], an);
+            float Rh[3][4], Rk[3][4], Rkh[3][4], Ra[3][4], t1[3][4], t2[3][4], t3[3][4];
+            ts_rot(ax, s.hip, hp, Rh); ts_rot(ax, -s.knee, kn, Rk); ts_rot(ax, -0.5f * s.knee, kn, Rkh); ts_rot(ax, -(s.hip - s.knee), an, Ra);
+            ts_mul(up, Rh, t1);                    // the thigh
+            ts_mul(t1, Rk, t2);                    // the shin
+            ts_mul(t2, Ra, t3);                    // the foot, level again
+            ts_mul(t1, S[b], D[b]);
+            float t4[3][4]; ts_mul(t1, Rkh, t4); ts_mul(t4, S[b + 1], D[b + 1]);  // (Knee: the kneecap's helper, half)
+            ts_mul(t2, S[b + 2], D[b + 2]); ts_mul(t2, S[b + 3], D[b + 3]);
+            ts_mul(t3, S[b + 4], D[b + 4]); ts_mul(t3, S[b + 5], D[b + 5]);
+            if (side == 0) {  // (Belt_A: the tassel at his front left lies along the thigh)
+                float Rh2[3][4], t5[3][4]; ts_rot(ax, 0.5f * s.hip, hp, Rh2); ts_mul(up, Rh2, t5);
+                ts_mul(t5, S[84], D[84]); ts_mul(t1, S[85], D[85]); ts_mul(t1, S[86], D[86]);
+            }
+        }
+    }
+    *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
+    m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
+    *out = m->d;
+    return true;
+}
 static bool up_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     static struct { uint64_t addr, size, gen, serial, seq; uint32_t gw, gh; float sx, sy; bool found; VkDescriptorBufferInfo d; } memo[8];
     __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
@@ -5791,6 +5881,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if (stage == 0 && drw.up_fix.sx > 0 && up_patch(r.addr, size, &direct)) return direct;  // (drw.up_fix: texel grid)
     if (stage == 1 && drw.up_fix.sx > 0 && up_patch_frag(r.addr, size, &direct)) return direct;  // (drw.up_fix: texel step)
     if (stage == 0 && k == 3 && hud_patch(r.addr, size, &direct)) return direct;  // (a 16:9 HUD layer: see hud_patch)
+    if (stage == 0 && k == 6 && tides_seat_patch(r.addr, r.size, size, &direct)) return direct;  // (Tides: Link seated)
     if (ubo_direct(r.addr, size, &direct)) return direct;  // (an integrated GPU reads the game's memory itself)
     // snapshot: later CPU writes must not leak in. Shared by the draws of one submission binding the same range:
     // within a command list nothing writes guest memory (no inline UpdateUniformBuffer: that writes through below

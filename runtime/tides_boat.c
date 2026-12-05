@@ -114,6 +114,11 @@ typedef struct {
     // weather wind yet, and it does not push the boat: one steady wind until the wind rune sets it (item 8)
     double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
     double wind_speed;    // m/s
+    // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3; a stand-in pose made by the renderer, tides_boat.h TidesSeat)
+    double seat;          // 1 on, 0 off (he stands, as before)
+    double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up)
+    double seat_hip;      // degrees: the thighs swung forward from hanging (90: level)
+    double seat_knee;     // degrees: the knees bent back from straight
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -123,6 +128,7 @@ static Feel feel = {
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .wind_deg = 60.0, .wind_speed = 5.0,
+    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0,
 };
 
 // ---- state
@@ -741,13 +747,38 @@ static void camera_follow(void) {
     if (control_cell_set(&control_cell_camera_eye, e)) cam_turns++;
 }
 
+// Link seated (tides_seat): two copies, the reader takes the one last finished; [2] none
+static TidesSeat g_seat[2];
+static _Atomic int g_seat_cur = -1;
+bool tides_seat(TidesSeat *out) {
+    int c = atomic_load_explicit(&g_seat_cur, memory_order_acquire);
+    if (c < 0) return false;
+    *out = g_seat[c];
+    return true;
+}
+static void seat_publish(const double p[3]) {
+    if (!p || feel.seat < 0.5) { atomic_store_explicit(&g_seat_cur, -1, memory_order_release); return; }
+    int n = atomic_load_explicit(&g_seat_cur, memory_order_relaxed) == 0 ? 1 : 0;
+    TidesSeat *s = &g_seat[n];
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 3; i++) {
+        s->link[i] = (float)p[i];
+        s->target[i] = (float)(pose.pos[i] + pose.rot[0][i] * feel.seat_x + pose.rot[1][i] * feel.seat_y);
+        s->fwd[i] = (float)pose.rot[0][i]; s->up[i] = (float)pose.rot[1][i];
+    }
+    pthread_mutex_unlock(&lock);
+    s->hip = (float)(feel.seat_hip * 0.017453292519943295); s->knee = (float)(feel.seat_knee * 0.017453292519943295);
+    atomic_store_explicit(&g_seat_cur, n, memory_order_release);
+}
+
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
 void tides_boat_frame(void) {
     prompt_frame();
-    if (!atomic_load_explicit(&helm, memory_order_relaxed)) { cam_have = false; return; }
+    if (!atomic_load_explicit(&helm, memory_order_relaxed)) { cam_have = false; seat_publish(NULL); return; }
     double l[3], p[3];
-    if (!link_local(l, p)) return;
-    if (!by_deck(l)) { tides_boat_helm_set(false); return; }
+    if (!link_local(l, p)) { seat_publish(NULL); return; }
+    if (!by_deck(l)) { seat_publish(NULL); tides_boat_helm_set(false); return; }
+    seat_publish(p);
     camera_follow();
     double dx = l[0] - helm_local[0], dz = l[2] - helm_local[2];
     if (feel.pin_slack <= 0 || dx * dx + dz * dz <= feel.pin_slack * feel.pin_slack) return;
@@ -767,7 +798,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time),
-    K(wind_deg), K(wind_speed),
+    K(wind_deg), K(wind_speed), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},

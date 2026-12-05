@@ -219,6 +219,7 @@ static void trail_at(int back, const float pos[3], float *x, float *z) {
 static struct { int n; double ts, K, S, E, k[MAX_WAVES], w[MAX_WAVES], a[MAX_WAVES], dx[MAX_WAVES], dz[MAX_WAVES], ph[MAX_WAVES]; } waves;
 static double g_ride_h;                // the water's height under the hull at the last step (m over still water)
 static bool g_riding;                  // the last step followed the waves
+static double g_ride_lean_deg;          // the lean into a turn the ride aims at now (degrees; reported)
 static double g_ride_i;                // the height's trim (m/s), integrated from its error (feel.ride_i_time)
 // The sea's swell fades in shallow water as the shaders draw it (kk = smoothstep(1 m, 8 m, depth)); the same factor
 // per 4 m cell of the map, from the terrain's height (the spike's w4_depth.py, from the player's own dump: it stays in
@@ -498,6 +499,7 @@ void tides_boat_step(uint64_t world, float ratio) {
             double lean = fmax(-lmax, fmin(lmax, feel.ride_lean * 0.017453292519943295 * av[1] * v_fwd));
             double lift = feel.ride_lift * 0.017453292519943295 * fmax(0.0, fmin(1.0, v_fwd / fmax(feel.top_speed, 0.1)));
             double tl = tan(lean) * feel.ride, tf = tan(lift) * feel.ride;
+            g_ride_lean_deg = lean * 57.29577951308232;
             n[0] += bz * tl - bx * tf; n[2] += -bx * tl - bz * tf;
             double nn = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
             for (int i = 0; i < 3; i++) n[i] /= nn;
@@ -992,6 +994,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     }
     if (link) {
         control_field_num(r, "link_x", l[0]); control_field_num(r, "link_y", l[1]); control_field_num(r, "link_z", l[2]);
+        control_field_num(r, "ride_lean_now", g_ride_lean_deg);
         control_field_num(r, "seat_w", g_seat_w); control_field_num(r, "seat_lean", g_seat_lean * 57.29577951308232);
         control_field_bool(r, "on_deck", pose.ok && on_deck(l));
     }

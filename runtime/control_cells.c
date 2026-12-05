@@ -155,6 +155,10 @@ static bool pitch_check(const void *value) { float v = *(const float *)value; re
 static const CellChain eye_chains[] = {{3, {0x60, 0x2b8, 0x5b0}}, {3, {0x60, 0x328, 0x540}}};
 static const CellChain target_chains[] = {{3, {0x60, 0x2b8, 0x5bc}}, {3, {0x60, 0x328, 0x54c}}};
 static const CellChain pitch_chains[] = {{4, {0x60, 0x2b8, 0x2a8, 0xd14}}, {4, {0x60, 0x328, 0x238, 0xd14}}};
+// (Tides, W3_NOTES 63) the camera's angle, 0x44 after the pitch in the same object: written there the main projection
+// takes it the next frame (sin, cos, tan and all); the game keeps it, it does not rewrite it each frame
+static const CellChain fovy_chains[] = {{4, {0x60, 0x2b8, 0x2a8, 0xd58}}, {4, {0x60, 0x328, 0x238, 0xd58}}};
+static bool fovy_check(const void *value) { float v = *(const float *)value; return isfinite(v) && v > 0.3f && v < 2.2f; }
 const ControlCell control_cell_camera_eye = {
     "camera.eye", "the camera's position x y z (move it around camera.target to turn the camera)", offsetof(GameSites, player_info), CELL_F32, 3,
     eye_chains, 2, eye_check,
@@ -163,13 +167,18 @@ const ControlCell control_cell_camera_target = {
     "camera.target", "the point the camera looks at x y z (a little above Link)", offsetof(GameSites, player_info), CELL_F32, 3,
     target_chains, 2, target_check,
 };
+const ControlCell control_cell_camera_fovy = {
+    "camera.fovy", "the camera's vertical field of view in radians (BotW's 50 degrees: 0.8727)", offsetof(GameSites, player_info), CELL_F32, 1,
+    fovy_chains, 2, fovy_check,
+};
 const ControlCell control_cell_camera_pitch = {
     "camera.pitch", "minus the camera pitch in degrees (positive looks down; the game clamps it to +-89)", offsetof(GameSites, player_info), CELL_F32, 1,
     pitch_chains, 2, pitch_check,
 };
 
 static const ControlCell *const all_cells[] = {&control_cell_player_pos, &control_cell_player_fall_top, &control_cell_player_fall_top2,
-                                               &control_cell_camera_eye, &control_cell_camera_target, &control_cell_camera_pitch};
+                                               &control_cell_camera_eye, &control_cell_camera_target, &control_cell_camera_pitch,
+                                               &control_cell_camera_fovy};
 
 const ControlCell *control_cell_find(const char *name) {
     for (size_t i = 0; i < sizeof all_cells / sizeof *all_cells; i++)

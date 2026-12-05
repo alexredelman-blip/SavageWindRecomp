@@ -100,6 +100,10 @@ typedef struct {
     double pin_slack;     // m Link may slip from his helm spot before he is put back
     double helm[3];       // the helm spot in the body's own axes (the King of Red Lions: the stern platform by the tiller)
     double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
+    double fov_kick;      // degrees: the field of view widens by this at top speed (BFS 2 "widen a few degrees as the sail
+                          // fills and speed builds, ease back when slowing"; by the speed's share from 2 m/s, squared)
+    double fov_fill;      // degrees more while the sail fills (the wind catch's pulse)
+    double fov_time;      // s: how fast the field of view follows (it eases in and back)
     double cam_lag;       // s: the camera trails the bow's turning on a critically damped spring (BFS 6 "slight springy
                           // lag"; in a steady turn it trails by about cam_lag x the turn rate, then catches up); 0: exact
     double cam_low;       // degrees (the pitch cell: positive looks down): under way the camera eases toward it (BFS 1:
@@ -158,7 +162,7 @@ static Feel feel = {
     .turn_rate = 36.0, .turn_time = 0.45, .turn_at_rest = 0.4, .turn_full_at = 4.0,
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
-    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
+    .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .fov_kick = 6.0, .fov_fill = 2.0, .fov_time = 0.8, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
@@ -937,6 +941,7 @@ static void world_wind(void) {
 }
 
 static bool g_camhold_on; static long g_camhold_off; static float g_camhold_v;  // (boat camhold: debugging)
+static struct { uint64_t addr; float v; } g_hold[16]; static int g_nhold;   // (boat hold: debugging, absolute addresses)
 // Once per presented frame: Link stays at his helm spot; off the deck (a fall, a warp) the helm is left.
 // Link swimming (tides_swim): two copies, the reader takes the one last finished
 static TidesSwim g_swim[2];
@@ -977,6 +982,27 @@ static void swim_frame(double dt) {
     atomic_store_explicit(&g_swim_cur, n, memory_order_release);
 }
 
+// The FOV kick (BFS 2): the camera's own angle cell (W3_NOTES 63) eased toward the game's angle + the kick at the helm,
+// and back after. The game's angle is what the cell held before the first write, taken anew whenever the game changes
+// it (another camera, an event): never fought.
+static double g_fov_kick;          // degrees now (eased)
+static double g_fov_base = -1;     // the game's own angle, radians (-1: not known)
+static double g_fov_written = -1;  // what was written last (-1: nothing written since the base was taken)
+static void fov_frame(double dt, double speed, bool at_helm) {
+    double f;
+    if (!control_cell_get(&control_cell_camera_fovy, &f)) { g_fov_base = g_fov_written = -1; g_fov_kick = 0; return; }
+    if (g_fov_written < 0 || fabs(f - g_fov_written) > 1e-4) { g_fov_base = f; g_fov_written = -1; }  // (the game's)
+    double sp = fmin(1.0, fmax(0.0, (fabs(speed) - 2.0) / fmax(feel.top_speed - 2.0, 0.1)));
+    double want = at_helm ? feel.fov_kick * sp * sp + feel.fov_fill * g_fill : 0.0;
+    g_fov_kick += (want - g_fov_kick) * (dt > 0 && feel.fov_time > 0.01 ? 1.0 - exp(-dt / feel.fov_time) : 1.0);
+    if (g_fov_kick < 0.02 && want <= 0.0) {   // (eased back: the game's own value, then hands off)
+        g_fov_kick = 0;
+        if (g_fov_written >= 0) { double v = g_fov_base; control_cell_set(&control_cell_camera_fovy, &v); g_fov_written = -1; }
+        return;
+    }
+    double v = g_fov_base + g_fov_kick * 0.0174532925;
+    if (control_cell_set(&control_cell_camera_fovy, &v)) g_fov_written = (float)v;
+}
 static void sound_frame(void) {
     static uint64_t last; static double prev_fill;
     uint64_t now = plat_now_ns();
@@ -992,6 +1018,7 @@ static void sound_frame(void) {
     st.wind_gain = feel.snd_wind; st.sail_gain = feel.snd_sail; st.spray_gain = feel.snd_spray;
     tides_sound_frame(&st);
     swim_frame(st.dt);
+    fov_frame(st.dt, st.speed, st.active);
 }
 
 void tides_boat_frame(void) {
@@ -999,6 +1026,7 @@ void tides_boat_frame(void) {
     world_wind();
     sound_frame();
     if (g_camhold_on) { uint64_t e = control_cell_addr(&control_cell_camera_eye); if (e) control_mem_poke(e + g_camhold_off, &g_camhold_v, 4); }
+    for (int i = 0; i < g_nhold; i++) control_mem_poke(g_hold[i].addr, &g_hold[i].v, 4);
     double l[3], p[3];
     if (!atomic_load_explicit(&helm, memory_order_relaxed)) {  // (standing up: the last 0.3 s of the seat, where he is now)
         cam_have = false;
@@ -1025,7 +1053,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
 #define K(n) {#n, offsetof(Feel, n)}
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
-    K(cam_follow), K(cam_lag), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
+    K(cam_follow), K(cam_lag), K(fov_kick), K(fov_fill), K(fov_time), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
     K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
     {"sail", 0},  // (not in Feel: handled apart)
@@ -1092,6 +1120,34 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         uint32_t u[64]; memcpy(u, f, n * 4); at = 0; buf[0] = 0;
         for (unsigned long i = 0; i < n; i++) at += (size_t)snprintf(buf + at, sizeof buf - at, "%s%08x", i ? " " : "", u[i]);
         control_field_str(r, "hex", buf);
+        return;
+    }
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "hold")) {  // (debugging: a float held at an address every frame; "hold off")
+        if (argc == 3) { g_nhold = 0; control_field_num(r, "holds", 0); return; }
+        uint64_t a = strtoull(argv[2], NULL, 16); float v = strtof(argv[3], NULL);
+        if (g_nhold >= 16 || a < GUEST_LO || a + 4 > GUEST_HI || !isfinite(v)) { control_fail(r, "Usage: boat hold <hex addr> <float> | boat hold off (16 at most)"); return; }
+        g_hold[g_nhold].addr = a; g_hold[g_nhold].v = v; g_nhold++;
+        control_field_num(r, "holds", g_nhold);
+        return;
+    }
+    if (argc == 2 && !strcmp(argv[1], "fovfind")) {  // (debugging, the field of view: once to start, again for the places)
+        static bool started;
+        uint64_t out[64]; size_t n = 0;
+        int st = control_mem_find_vec3_poll(out, 64, &n);
+        if (st == 1) { control_field_str(r, "status", "running"); return; }
+        if (st == 2 && started) {
+            char buf[64 * 80] = {0}; size_t at = 0;
+            for (size_t i = 0; i < n; i++) {
+                float f[8] = {0};
+                control_mem_peek(out[i] - 8, f, sizeof f);
+                at += (size_t)snprintf(buf + at, sizeof buf - at, "%s%llx:%.5g,%.5g|%.6g,%.6g,%.6g,%.6g|%.5g,%.5g", i ? ";" : "",
+                                       (unsigned long long)out[i], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            }
+            control_field_num(r, "found", (double)n); control_field_str(r, "places", buf);
+            started = false; return;
+        }
+        started = control_mem_find_proj_start();
+        control_field_str(r, "status", started ? "started" : "busy");
         return;
     }
     if (argc == 5 && !strcmp(argv[1], "pickat")) {  // (debugging: as pick, round the point x y z)
@@ -1164,6 +1220,8 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_num(r, "wind_deg", feel.wind_deg); control_field_num(r, "wind_set", g_wind_set_n);
         control_field_num(r, "speed_want", g_want_prev);
         control_field_num(r, "cam_lag_deg", g_cam_lag_deg);
+        control_field_num(r, "fov_kick", g_fov_kick);
+        { double f; if (control_cell_get(&control_cell_camera_fovy, &f)) control_field_num(r, "fov_deg", f * 57.2957795); }
         control_field_bool(r, "swimming", g_swim_now); control_field_num(r, "swim_dy", g_swim_dy * g_swim_w);
         control_field_num(r, "swim_t", waves.n ? wave_time() : -2); control_field_num(r, "swim_waves", waves.n);
         control_field_num(r, "swim_k", depth_k(p[0], p[2])); control_field_num(r, "swim_y", p[1]);  // (what the stick asks, the wind's share in: before the wind catch's surge)

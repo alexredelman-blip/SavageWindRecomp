@@ -36,7 +36,8 @@ const ControlCell *control_cell_find(const char *name);
 
 // The cells themselves
 extern const ControlCell control_cell_player_pos;  // Link's real position (x y z); `pos` reads a copy the game rewrites every frame
-extern const ControlCell control_cell_camera_eye, control_cell_camera_target, control_cell_camera_pitch;  // the orbit camera; yaw is the direction eye -> target
+extern const ControlCell control_cell_camera_eye, control_cell_camera_target, control_cell_camera_pitch;
+extern const ControlCell control_cell_camera_fovy;  // (Tides) the camera's vertical field of view, radians  // the orbit camera; yaw is the direction eye -> target
 extern const ControlCell control_cell_player_fall_top, control_cell_player_fall_top2;  // highest y since he left the ground (two copies); fall damage is the drop from it
 
 // Read the stored orbit camera, in any AA mode. Yaw 0 looks along +z, 90 along +x; pitch positive looks up.

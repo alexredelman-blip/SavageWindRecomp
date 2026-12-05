@@ -557,6 +557,20 @@ static uint64_t vec_out[VEC_MAX];
 static float vec_v[3], vec_tol;
 static atomic_int vec_state;  // 0 none, 1 running, 2 done (found list ready), read with acquire
 static size_t vec_found;
+static int vec_mode;  // 0 three floats; 1 (Tides, the field of view) an angle then the sin, cos and tan of its half
+static size_t proj_cb(const void *p, size_t n, void *vctx) {
+    VecCtx *c = vctx;
+    const unsigned char *b = p;
+    for (size_t o = 0; o + 16 <= n && c->found < VEC_MAX; o += 4) {
+        float f[4];
+        memcpy(f, b + o, 16);
+        if (!(f[1] > 0.05f && f[1] < 0.96f && f[2] > 0.28f && f[2] < 0.999f)) continue;  // (a half angle of 3 to 73 degrees)
+        if (fabsf(f[1] * f[1] + f[2] * f[2] - 1.0f) > 2e-4f || fabsf(f[3] * f[2] - f[1]) > 2e-4f) continue;
+        if (!(f[0] > 0.1f && f[0] < 2.6f) || fabsf(sinf(f[0] * 0.5f) - f[1]) > 2e-4f) continue;
+        vec_out[c->found++] = c->guest + o;
+    }
+    return 0;
+}
 static size_t vec_cb(const void *p, size_t n, void *vctx) {
     VecCtx *c = vctx;
     static uint32_t offs[CHUNK / 4 + 16];
@@ -590,7 +604,7 @@ static void *vec_worker(void *unused) {
             if (!len) len = 4;
             c.guest = a;
             size_t ret;
-            ms_guarded((const void *)(uintptr_t)a, len, vec_cb, &c, &ret);  // (a faulting chunk is just skipped)
+            ms_guarded((const void *)(uintptr_t)a, len, vec_mode ? proj_cb : vec_cb, &c, &ret);  // (a faulting chunk is just skipped)
             off += len;
         }
     }
@@ -600,7 +614,16 @@ static void *vec_worker(void *unused) {
 }
 bool control_mem_find_vec3_start(const float v[3], float tol) {
     if (atomic_load(&vec_state) == 1) return false;
-    memcpy(vec_v, v, sizeof vec_v); vec_tol = tol; vec_found = 0;
+    memcpy(vec_v, v, sizeof vec_v); vec_tol = tol; vec_found = 0; vec_mode = 0;
+    atomic_store(&vec_state, 1);
+    pthread_t t;
+    if (pthread_create(&t, NULL, vec_worker, NULL)) { atomic_store(&vec_state, 0); return false; }
+    pthread_detach(t);
+    return true;
+}
+bool control_mem_find_proj_start(void) {   // (Tides: every perspective projection's angle; results by control_mem_find_vec3_poll)
+    if (atomic_load(&vec_state) == 1) return false;
+    vec_found = 0; vec_mode = 1;
     atomic_store(&vec_state, 1);
     pthread_t t;
     if (pthread_create(&t, NULL, vec_worker, NULL)) { atomic_store(&vec_state, 0); return false; }

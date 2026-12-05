@@ -17,3 +17,4 @@ bool control_mem_poke(uint64_t addr, const void *buf, size_t n);  // write n <= 
 #define CONTROL_MEM_VEC_MAX 256
 bool control_mem_find_vec3_start(const float v[3], float tol);
 int control_mem_find_vec3_poll(uint64_t *out, size_t max, size_t *n);
+bool control_mem_find_proj_start(void);  // (Tides) places holding an angle, then the sin, cos and tan of its half

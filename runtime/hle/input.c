@@ -1303,7 +1303,10 @@ static void fill_state(Cpu *c) {
         if (dx || dy) lx = dx * m, ly = dy * m;
     }
     control_input_apply(&b, &lx, &ly, &rx, &ry);
-    tides_boat_input(&b, &lx, &ly, in_play);  // (Tides: at the raft's helm the stick steers the boat)
+    // (Tides: at the raft's helm the stick steers the boat. The window's focus is left out of its "in play": unfocused, the
+    // player's own input is already muted above, and the control endpoint's scripted input then still steers, as tests
+    // need; menus, the overlay, events, talks and the cursor still pause the helm.)
+    tides_boat_input(&b, &lx, &ly, !ui_menu && !menu_input_captured() && !pc_cursor_active() && !framepace_in_event() && !framepace_dialogue_ui());
     // (after the control endpoint's buttons and sticks: a scripted press latches as a player's does)
     b = toggle_sprint(b, lx, ly, in_play);
     b = unconsumed_buttons(b);

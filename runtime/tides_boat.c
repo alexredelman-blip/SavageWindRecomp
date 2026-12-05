@@ -645,14 +645,17 @@ bool tides_boat_helm_set(bool want) {
         double l[3], p[3];
         // Not from the water: a swimming Link stays in the water when moved (his swim keeps him at the surface); he climbs
         // aboard by swimming into the side, BotW's own climb (measured: on the deck in 3.5 s), then takes the helm here.
-        if (!link_local(l, p) || !by_deck(l) || l[1] < 0.05) return false;
+        if (!link_local(l, p) || !by_deck(l) || l[1] < 0.05) {
+            LOG("[boat] helm refused: Link at %.2f %.2f %.2f in the boat's axes (by the deck %d)\n", l[0], l[1], l[2], by_deck(l));
+            return false;
+        }
         // Mounting from the deck or from the shore beside it: Link goes to the helm spot (D-227)
         double w[3];
         pthread_mutex_lock(&lock);
         for (int i = 0; i < 3; i++)
             w[i] = pose.pos[i] + pose.rot[0][i] * feel.helm[0] + pose.rot[1][i] * feel.helm[1] + pose.rot[2][i] * feel.helm[2];
         pthread_mutex_unlock(&lock);
-        if (!control_cell_set(&control_cell_player_pos, w)) return false;
+        if (!control_cell_set(&control_cell_player_pos, w)) { LOG("[boat] helm refused: Link could not be put at the helm spot\n"); return false; }
         memcpy(helm_local, feel.helm, sizeof helm_local);
         atomic_store(&in_x, 0); atomic_store(&in_y, 0);
         atomic_store(&helm_paused, false);
@@ -675,6 +678,8 @@ void tides_boat_input(uint64_t *b, int32_t *lx, int32_t *ly, bool in_play) {
         uint64_t now = plat_now_ns();
         if (in_play && now - toggled_ns > 300000000ull) {
             if (!on && a && !prev_a) {
+                static int nlog;
+                if (nlog++ < 20) LOG("[boat] action pressed: by the deck %d (Link %.2f %.2f %.2f)\n", near, l[0], l[1], l[2]);
                 if (near && tides_boat_helm_set(true)) on = true, toggled_ns = now;  // (from the deck, the shore or the water beside it)
             } else if (on && ((a && !prev_a) || (bb && !prev_b))) {
                 tides_boat_helm_set(false); on = false; toggled_ns = now;

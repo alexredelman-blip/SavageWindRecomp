@@ -933,6 +933,13 @@ uint64_t tides_pick(float pos[3]) {
 }
 
 static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if (argc == 2 && !strcmp(argv[1], "eyewater")) {  // (testing: the camera's eye against the shaders' water under it)
+        double e[3], t = wave_time();
+        if (!control_cell_get(&control_cell_camera_eye, e) || t < 0) { control_fail(r, "no camera or no wave set"); return; }
+        double w = 245.0 + wave_h(e[0], e[2], t);  // (the sea's level, D-206, plus the swell the shaders draw there)
+        control_field_num(r, "eye_y", e[1]); control_field_num(r, "water_y", w); control_field_num(r, "above", e[1] - w);
+        return;
+    }
     if ((argc == 4 || argc == 3) && !strcmp(argv[1], "camhold")) {  // (debugging: a float held at eye + offset every frame; "off")
         if (argc == 3) { g_camhold_on = false; return; }
         g_camhold_off = strtol(argv[2], NULL, 16); g_camhold_v = strtof(argv[3], NULL); g_camhold_on = true;

@@ -108,6 +108,8 @@ typedef struct {
     double ride_span_x;   // m: where the water's height is read, ahead of and behind the centre
     double ride_span_z;   // m: ... and to each side
     double ride_tilt;     // share of the water's tilt the hull takes (1: all; less: the hull bridges the short waves)
+    double ride_i_time;   // s: the height's steady error (the game's own gravity and buoyancy inside each step: about
+                          // 0.13 m low, MEASURED) is trimmed out with this time (0: no trim)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -116,7 +118,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5,
 };
 
 // ---- state
@@ -198,6 +200,38 @@ static void trail_at(int back, const float pos[3], float *x, float *z) {
 static struct { int n; double ts, K, S, E, k[MAX_WAVES], w[MAX_WAVES], a[MAX_WAVES], dx[MAX_WAVES], dz[MAX_WAVES], ph[MAX_WAVES]; } waves;
 static double g_ride_h;                // the water's height under the hull at the last step (m over still water)
 static bool g_riding;                  // the last step followed the waves
+static double g_ride_i;                // the height's trim (m/s), integrated from its error (feel.ride_i_time)
+// The sea's swell fades in shallow water as the shaders draw it (kk = smoothstep(1 m, 8 m, depth)); the same factor
+// per 4 m cell of the map, from the terrain's height (the spike's w4_depth.py, from the player's own dump: it stays in
+// the build folder), names SAVAGEWIND_TIDES_DEPTH: "TDK1", u32 nx, u32 nz, f32 cell, f32 x0, f32 z0, then nx * nz bytes
+// (0..255 = 0..1), row by row along z. Without it the swell counts in full everywhere.
+static struct { uint32_t nx, nz; float cell, x0, z0; uint8_t *k; } depthk;
+static void depth_load(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    const char *path = getenv("SAVAGEWIND_TIDES_DEPTH");
+    FILE *f = path && *path ? fopen(path, "rb") : NULL;
+    if (!f) return;
+    char magic[4]; uint32_t nx = 0, nz = 0; float h[3];
+    if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "TDK1", 4) && fread(&nx, 4, 1, f) == 1 && fread(&nz, 4, 1, f) == 1 &&
+        fread(h, 4, 3, f) == 3 && nx && nz && nx <= 8192 && nz <= 8192 && h[0] > 0) {
+        uint8_t *k = malloc((size_t)nx * nz);
+        if (k && fread(k, 1, (size_t)nx * nz, f) == (size_t)nx * nz) {
+            depthk.nx = nx; depthk.nz = nz; depthk.cell = h[0]; depthk.x0 = h[1]; depthk.z0 = h[2]; depthk.k = k;
+            LOG("[boat] depth: %ux%u cells of %.1f m from %s\n", nx, nz, h[0], path);
+        } else free(k);
+    }
+    fclose(f);
+}
+static double depth_k(double x, double z) {  // bilinear; 1 off the grid or without it
+    if (!depthk.k) return 1.0;
+    double fx = (x - depthk.x0) / depthk.cell - 0.5, fz = (z - depthk.z0) / depthk.cell - 0.5;
+    if (fx < 0 || fz < 0 || fx >= depthk.nx - 1 || fz >= depthk.nz - 1) return 1.0;
+    uint32_t i = (uint32_t)fx, j = (uint32_t)fz; double u = fx - i, v = fz - j;
+    const uint8_t *r0 = depthk.k + (size_t)j * depthk.nx + i, *r1 = r0 + depthk.nx;
+    return ((r0[0] * (1 - u) + r0[1] * u) * (1 - v) + (r1[0] * (1 - u) + r1[1] * u) * v) / 255.0;
+}
 static void waves_load(void) {
     static bool done;
     if (done) return;
@@ -237,7 +271,7 @@ static double wave_h(double x, double z, double t) {
         double ph = waves.k[i] * (waves.dx[i] * x + waves.dz[i] * z) - waves.w[i] * t + waves.ph[i];
         h += waves.K > 0 ? waves.a[i] * waves.S * (exp(waves.K * (sin(ph) - 1.0)) - waves.E) : waves.a[i] * sin(ph);
     }
-    return h;
+    return h * depth_k(x, z);  // (the shaders' kk: less swell over shallow ground)
 }
 // The water under the hull: its height averaged over the centre (twice), bow, stern and both sides, and its slope along
 // the bow (s_x) and across (s_z, toward the side (bz, -bx))
@@ -421,7 +455,7 @@ void tides_boat_step(uint64_t world, float ratio) {
 
     // riding the swell: the water under the hull (the waves the screen shows), and the body's vertical speed, roll and
     // pitch rates toward it; the helm below sets the level motion and the turn as before
-    waves_load();
+    waves_load(); depth_load();
     bool ride = false;
     double ride_vy = 0, ride_wx = 0, ride_wz = 0;
     double wt = waves.n && feel.ride > 0 ? wave_time() : -1;
@@ -430,7 +464,10 @@ void tides_boat_step(uint64_t world, float ratio) {
         double h = hull_water(pos[0], pos[2], bx, bz, wt, &s_x, &s_z);
         double h2 = hull_water(pos[0] + lv[0] * eps, pos[2] + lv[2] * eps, bx, bz, wt + eps, &s_x2, &s_z2);
         double y_t = feel.ride_rest - feel.ride_sink + h * feel.ride;
-        ride_vy = (y_t - pos[1]) / fmax(feel.ride_time_y, 0.02) + (h2 - h) / eps * feel.ride;
+        double err = y_t - pos[1];
+        if (feel.ride_i_time > 0) g_ride_i = fmax(-2.0, fmin(2.0, g_ride_i + err / feel.ride_i_time * dt / fmax(feel.ride_time_y, 0.02)));
+        else g_ride_i = 0;
+        ride_vy = err / fmax(feel.ride_time_y, 0.02) + (h2 - h) / eps * feel.ride + g_ride_i;
         // the water's normal: up, tipped by its slope along the bow (s_x) and across (s_z, toward (bz, -bx))
         double k = feel.ride_tilt * feel.ride;
         double gx = (s_x * bx + s_z * bz) * k, gz = (s_x * bz - s_z * bx) * k;
@@ -718,7 +755,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
-    K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt),
+    K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},

@@ -49,6 +49,7 @@
 #include "../../services/fs_layout.h"
 #include "../../perfcount.h"
 #include "../hud_scale.h"
+#include "../../tides_boat.h"
 
 static uint64_t stat_build_waits;  // draws that waited for their pipeline (draw_must_happen)
 static uint64_t stat_links_now;    // pipelines linked on the render thread within the frame's budget (link_now)
@@ -3293,6 +3294,24 @@ static char *cascade_blend_source(const ShaderInfo *si, int stage) {
 // The SPIR-V disk cache is keyed by the source it compiles, so a changed file is compiled again by itself. The
 // look-up runs once per stage build (stage_build, warm_module), never per frame or per draw: no cost while playing.
 static uint64_t hmix(uint64_t h, const void *p, size_t n);
+// (Tides water W4) Vertex stages swapped in from a file that carries the comment "tides:clock" (the sea's own vertex
+// shaders that move the swell): their draws give the sea's wave clock, cb4[37][0], to the boat (tides_note_clock), so
+// the boat can ride the waves the screen shows. A handful at most; filled as stages are built, read per draw.
+static _Atomic(const ShaderInfo *) tides_clock_si[8];
+static void tides_clock_add(const ShaderInfo *si) {
+    for (int i = 0; i < 8; i++) {
+        const ShaderInfo *e = NULL;
+        if (atomic_compare_exchange_strong(&tides_clock_si[i], &e, si) || e == si) return;
+    }
+}
+static bool tides_clock_has(const ShaderInfo *si) {
+    for (int i = 0; i < 8; i++) {
+        const ShaderInfo *e = atomic_load_explicit(&tides_clock_si[i], memory_order_relaxed);
+        if (!e) return false;
+        if (e == si) return true;
+    }
+    return false;
+}
 // (the hash leaves out the "// pc" marks SAVAGEWIND_SAVE_MSL adds: a shader has one name with and without them)
 static uint64_t text_hash(const char *s) {
     uint64_t h = 1469598103934665603ull;
@@ -3333,6 +3352,7 @@ static char *swap_source(const ShaderInfo *si, int stage) {
     fclose(f);
     static int nlog;
     if (nlog++ < 32) LOG("[glsl-swap] %s: %s\n", path, o ? "our source is compiled in place of the translation" : "could not be read");
+    if (o && stage == STAGE_VERTEX && strstr(o, "tides:clock")) tides_clock_add(si);
     return o;
 }
 
@@ -8142,19 +8162,13 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
     if (p->has_tint[set]) {
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 19,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        if (!tint) {
-            static uint64_t zero_seq;
-            static VkDescriptorBufferInfo zero_bi;
-            uint64_t seq = vk_pending_seq();
-            if (zero_seq != seq) {
-                float zero[8] = {0};
-                zero_bi = ubo_span(vk_transient_copy(zero, 32, 256), 32);
-                zero_seq = vk_pending_seq();
-            }
-            bi[n] = zero_bi;
-        } else {
-            bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint, 32, 256), 32);
-        }
+        // (Tides water W4) the tint's 8 floats, then the boat's 16 for our own shaders (tides_shader_block): translated
+        // shaders declare `vec4 ltint[2]` and read the first 32 bytes only
+        float blk[24];
+        if (tint) memcpy(blk, tint, 8 * sizeof(float));
+        else memset(blk, 0, 8 * sizeof(float));
+        tides_shader_block(blk + 8);
+        bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, blk, sizeof blk, 256), sizeof blk);
         w[n].pBufferInfo = &bi[n];
         n++;
     }
@@ -10246,6 +10260,15 @@ have_pipe:
     float zn = st.depth_range[0][0], zf = st.depth_range[0][1];
     drw.vp_sx = ps.sx; drw.vp_sy = ps.sy; drw.vp_ox = 0; drw.vp_oy = 0;
     float tint[8] = {0};  // per-draw tint (translate.c `ltint`): no game-specific highlight sets one yet
+    // (Tides water W4) a draw of the sea's own vertex shaders: its wave clock, cb4[37][0], for the boat (tides_clock_has)
+    if (pr->vi && tides_clock_has(pr->vi)) {
+        Range cr = st.ubuf[0][1];  // (vertex stage, binding 4: cbuf_base 3)
+        if (cr.addr >= GUEST_LO && cr.size >= 0x254 && cr.addr + 0x254 <= GUEST_HI) {
+            float c;
+            memcpy(&c, (const void *)(uintptr_t)(cr.addr + 0x250), sizeof c);
+            if (isfinite(c)) tides_note_clock(c);
+        }
+    }
     // fragment textures are bound before deciding the viewport (drw.tex_sc / drw.tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills drw.tex_sc for stage 1).
     if (profd) prof_dyn += SDL_GetTicksNS() - prof_td_;

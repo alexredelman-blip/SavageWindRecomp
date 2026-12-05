@@ -99,6 +99,15 @@ typedef struct {
     double pin_slack;     // m Link may slip from his helm spot before he is put back
     double helm[3];       // the helm spot in the body's own axes (the King of Red Lions: the stern platform by the tiller)
     double cam_follow;    // share of the boat's turning the camera turns with it (0: the game's camera alone, 1: all of it)
+    // riding the swell (BOAT_FEEL_SPEC, 5 Dec items 1 and 5): with a wave set loaded (SAVAGEWIND_TIDES_WAVES)
+    double ride;          // 0: the game's buoyancy alone (as before), 1: the body follows the waves the screen shows
+    double ride_rest;     // m: the body centre's height at rest on still water (measured: 245.008)
+    double ride_sink;     // m: sit the boat this much deeper than ride_rest (the Director: "about 8 inches deeper")
+    double ride_time_y;   // s: the height follows the water with this time (lag)
+    double ride_time_r;   // s: roll and pitch follow the water's tilt with this time
+    double ride_span_x;   // m: where the water's height is read, ahead of and behind the centre
+    double ride_span_z;   // m: ... and to each side
+    double ride_tilt;     // share of the water's tilt the hull takes (1: all; less: the hull bridges the short waves)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -106,6 +115,8 @@ static Feel feel = {
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0,
+    .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
+    .ride_span_z = 0.55, .ride_tilt = 0.8,
 };
 
 // ---- state
@@ -132,6 +143,111 @@ static bool prev_a, prev_b;
 static uint64_t toggled_ns;
 static uint64_t pins;
 static _Atomic bool helm_paused;        // at the helm, but the game is not in play (a menu, an event, a dialogue): no steering
+
+// ---- for our shaders (tides_shader_block): two copies, the reader takes the one last finished
+static float g_block[2][16];
+static _Atomic int g_block_cur;
+static _Atomic uint32_t g_clock_bits;  // the sea's wave clock as last noted by the renderer (float bits)
+#define TRAIL_EVERY 0.5                // s of game time between two samples of the wake's path
+#define TRAIL_N 16
+static struct { float x, z; } trail[TRAIL_N];
+static int trail_n, trail_i;           // samples kept, the next slot
+static double trail_t;                 // time since the last sample
+
+static _Atomic uint64_t g_clock_ns;    // when the renderer last noted the clock (riding the swell, below)
+void tides_note_clock(float clock) {
+    uint32_t b; memcpy(&b, &clock, 4);
+    if (atomic_exchange_explicit(&g_clock_bits, b, memory_order_relaxed) != b) atomic_store_explicit(&g_clock_ns, plat_now_ns(), memory_order_relaxed);
+}
+static float clock_now(void) {
+    uint32_t b = atomic_load_explicit(&g_clock_bits, memory_order_relaxed); float c; memcpy(&c, &b, 4); return c;
+}
+void tides_shader_block(float out[16]) {
+    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 16 * sizeof(float));
+}
+static void publish(const float b[16]) {
+    int n = 1 - atomic_load_explicit(&g_block_cur, memory_order_relaxed);
+    memcpy(g_block[n], b, 16 * sizeof(float));
+    atomic_store_explicit(&g_block_cur, n, memory_order_release);
+}
+// The wake's path: the body centre every TRAIL_EVERY s; `back` samples ago (the oldest kept, or now, when there are fewer)
+static void trail_note(const float pos[3], double dt) {
+    trail_t += dt;
+    if (trail_n && trail_t < TRAIL_EVERY) return;
+    trail_t = 0;
+    trail[trail_i].x = pos[0]; trail[trail_i].z = pos[2];
+    trail_i = (trail_i + 1) % TRAIL_N; if (trail_n < TRAIL_N) trail_n++;
+}
+static void trail_at(int back, const float pos[3], float *x, float *z) {
+    if (!trail_n) { *x = pos[0]; *z = pos[2]; return; }
+    if (back > trail_n) back = trail_n;
+    int k = (trail_i - back + TRAIL_N) % TRAIL_N;
+    *x = trail[k].x; *z = trail[k].z;
+}
+
+// ---- riding the swell (BOAT_FEEL_SPEC 5 Dec, items 1 and 5). The sea's vertex shaders move the water by a sum of
+// peaked waves (the spike's w4_swell_glsl.py, vs_lines): for each wave h += a S (e^(K (sin ph - 1)) - E), with
+// ph = k (dx x + dz z) - w t + phase, t = the clock (cb4[37][0], noted by the renderer) x ts. The same set, written out
+// by the spike's tools (w4_waves.py) into the file SAVAGEWIND_TIDES_WAVES names, gives the water's height under the
+// hull here, so the body can follow the waves the screen shows. Without the file the boat rides as before.
+//   ts <clock to seconds>
+//   sink <m>                (optional: feel.ride_sink, the boat this much deeper; our sea shader keeps the water out of the hull)
+//   peak <K> <S> <E>
+//   wave <length m> <amplitude m> <direction degrees from +x toward +z> <phase>   (one line per wave, at most 16)
+#define MAX_WAVES 16
+static struct { int n; double ts, K, S, E, k[MAX_WAVES], w[MAX_WAVES], a[MAX_WAVES], dx[MAX_WAVES], dz[MAX_WAVES], ph[MAX_WAVES]; } waves;
+static double g_ride_h;                // the water's height under the hull at the last step (m over still water)
+static bool g_riding;                  // the last step followed the waves
+static void waves_load(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    const char *path = getenv("SAVAGEWIND_TIDES_WAVES");
+    FILE *f = path && *path ? fopen(path, "r") : NULL;
+    if (!f) { if (path && *path) LOG("[boat] waves: %s could not be read: the boat rides on the game's buoyancy\n", path); return; }
+    char line[256];
+    waves.ts = 2.0; waves.K = 0; waves.S = 1; waves.E = 0;
+    while (fgets(line, sizeof line, f)) {
+        double L, A, deg, ph, sink;
+        if (sscanf(line, "ts %lf", &waves.ts) == 1) continue;
+        if (sscanf(line, "sink %lf", &sink) == 1 && isfinite(sink) && fabs(sink) < 1.0) { feel.ride_sink = sink; continue; }
+        if (sscanf(line, "peak %lf %lf %lf", &waves.K, &waves.S, &waves.E) == 3) continue;
+        if (waves.n < MAX_WAVES && sscanf(line, "wave %lf %lf %lf %lf", &L, &A, &deg, &ph) == 4 && L > 0.5) {
+            int i = waves.n++;
+            waves.k[i] = 6.283185307179586 / L; waves.w[i] = sqrt(9.81 * waves.k[i]); waves.a[i] = A;
+            waves.dx[i] = cos(deg * 0.017453292519943295); waves.dz[i] = sin(deg * 0.017453292519943295); waves.ph[i] = ph;
+        }
+    }
+    fclose(f);
+    LOG("[boat] waves: %d from %s (ts %.3f, peak %.3f)\n", waves.n, path, waves.ts, waves.K);
+}
+// The waves' time in seconds: the clock as last noted, carried on at its rate (0.5 a second, MEASURED) while the sea is
+// out of view; < 0 when there is no clock at all
+static double wave_time(void) {
+    float c = clock_now();
+    uint64_t at = atomic_load_explicit(&g_clock_ns, memory_order_relaxed);
+    if (!at || c == 0.0f) return -1;
+    double since = (double)(plat_now_ns() - at) * 1e-9;
+    if (since > 10.0) since = 10.0;
+    return (c + 0.5 * since) * waves.ts;
+}
+static double wave_h(double x, double z, double t) {
+    double h = 0;
+    for (int i = 0; i < waves.n; i++) {
+        double ph = waves.k[i] * (waves.dx[i] * x + waves.dz[i] * z) - waves.w[i] * t + waves.ph[i];
+        h += waves.K > 0 ? waves.a[i] * waves.S * (exp(waves.K * (sin(ph) - 1.0)) - waves.E) : waves.a[i] * sin(ph);
+    }
+    return h;
+}
+// The water under the hull: its height averaged over the centre (twice), bow, stern and both sides, and its slope along
+// the bow (s_x) and across (s_z, toward the side (bz, -bx))
+static double hull_water(double x, double z, double bx, double bz, double t, double *s_x, double *s_z) {
+    double sx = feel.ride_span_x, sz = feel.ride_span_z;
+    double hc = wave_h(x, z, t), hb = wave_h(x + bx * sx, z + bz * sx, t), hs = wave_h(x - bx * sx, z - bz * sx, t);
+    double hp = wave_h(x + bz * sz, z - bx * sz, t), hq = wave_h(x - bz * sz, z + bx * sz, t);
+    *s_x = (hb - hs) / (2 * sx); *s_z = (hp - hq) / (2 * sz);
+    return (2 * hc + hb + hs + hp + hq) / 6.0;
+}
 
 // The prompts' boxes: lower corner, upper corner (the raft's own axes), as the data mod writes them
 #define PROMPT_OFF 1000.0f       // a lower corner's height that switches its box off
@@ -257,6 +373,7 @@ void tides_boat_step(uint64_t world, float ratio) {
         LOG("[boat] the raft is gone\n");
         g_body = g_world = 0; pose.ok = false; g_speed = g_speed_vel = g_turn = g_turn_vel = g_set_x = g_set_z = 0; g_moored = false;
         atomic_store(&helm, false);
+        float none[16] = {0}; publish(none); trail_n = trail_i = 0;  // (our shaders: no boat)
     }
     if (!g_body) {
         uint64_t b = find_raft(world);
@@ -294,6 +411,43 @@ void tides_boat_step(uint64_t world, float ratio) {
     memcpy(pose.vel, lv, sizeof pose.vel); memcpy(pose.ang, av, sizeof pose.ang);
     pose.ok = true; pose.steps++;
 
+    // for our shaders: where the boat is, where it points, how fast, the sea's clock, and its path (the wake)
+    trail_note(pos, dt);
+    {
+        float b[16] = {pos[0], pos[1], pos[2], 1.0f, (float)bx, (float)bz, (float)v_fwd, clock_now()};
+        for (int i = 0; i < 4; i++) trail_at((int)(1.5 * (i + 1) / TRAIL_EVERY + 0.5), pos, &b[8 + 2 * i], &b[9 + 2 * i]);
+        publish(b);
+    }
+
+    // riding the swell: the water under the hull (the waves the screen shows), and the body's vertical speed, roll and
+    // pitch rates toward it; the helm below sets the level motion and the turn as before
+    waves_load();
+    bool ride = false;
+    double ride_vy = 0, ride_wx = 0, ride_wz = 0;
+    double wt = waves.n && feel.ride > 0 ? wave_time() : -1;
+    if (wt >= 0) {
+        double s_x, s_z, s_x2, s_z2, eps = 0.05;
+        double h = hull_water(pos[0], pos[2], bx, bz, wt, &s_x, &s_z);
+        double h2 = hull_water(pos[0] + lv[0] * eps, pos[2] + lv[2] * eps, bx, bz, wt + eps, &s_x2, &s_z2);
+        double y_t = feel.ride_rest - feel.ride_sink + h * feel.ride;
+        ride_vy = (y_t - pos[1]) / fmax(feel.ride_time_y, 0.02) + (h2 - h) / eps * feel.ride;
+        // the water's normal: up, tipped by its slope along the bow (s_x) and across (s_z, toward (bz, -bx))
+        double k = feel.ride_tilt * feel.ride;
+        double gx = (s_x * bx + s_z * bz) * k, gz = (s_x * bz - s_z * bx) * k;
+        double nl = sqrt(gx * gx + 1.0 + gz * gz), n[3] = {-gx / nl, 1.0 / nl, -gz / nl};
+        double u[3] = {rot[1][0], rot[1][1], rot[1][2]};  // the body's up axis in the world
+        double tr = fmax(feel.ride_time_r, 0.02);
+        ride_wx = (u[1] * n[2] - u[2] * n[1]) / tr;
+        ride_wz = (u[0] * n[1] - u[1] * n[0]) / tr;
+        ride = isfinite(ride_vy) && isfinite(ride_wx) && isfinite(ride_wz);
+        g_ride_h = h;
+    }
+    g_riding = ride;
+    if (ride) {  // (a sleeping body ignores its velocity)
+        uint8_t zero = 0;
+        control_mem_poke(g_body + BODY_SLEEP_COUNT, &zero, 1);
+    }
+
     // the helm's wishes
     bool on = atomic_load(&helm);
     double sx = on ? atomic_load(&in_x) / 32767.0 : 0, sy = on ? atomic_load(&in_y) / 32767.0 : 0;
@@ -310,8 +464,8 @@ void tides_boat_step(uint64_t world, float ratio) {
         double a = fmin(d * feel.moor_pull, feel.moor_max), dh = g_moor[2] - heading;
         if (dh > 3.14159265358979) dh -= 6.28318530717959;
         if (dh < -3.14159265358979) dh += 6.28318530717959;
-        float mlv[3] = {(float)(lv[0] * k + (d > 1e-6 ? dx / d * a * dt : 0)), lv[1], (float)(lv[2] * k + (d > 1e-6 ? dz / d * a * dt : 0))};
-        float mav[3] = {av[0], (float)(av[1] * k + fmax(-0.5, fmin(0.5, dh * feel.moor_pull)) * dt), av[2]};
+        float mlv[3] = {(float)(lv[0] * k + (d > 1e-6 ? dx / d * a * dt : 0)), ride ? (float)ride_vy : lv[1], (float)(lv[2] * k + (d > 1e-6 ? dz / d * a * dt : 0))};
+        float mav[3] = {ride ? (float)ride_wx : av[0], (float)(av[1] * k + fmax(-0.5, fmin(0.5, dh * feel.moor_pull)) * dt), ride ? (float)ride_wz : av[2]};
         g_speed = g_speed_vel = g_turn = g_turn_vel = 0; g_set_x = mlv[0]; g_set_z = mlv[2];
         for (int i = 0; i < 3; i++) if (!isfinite(mlv[i]) || !isfinite(mav[i])) goto out;
         control_mem_poke(g_body + BODY_LIN_VEL, mlv, sizeof mlv);
@@ -334,9 +488,9 @@ void tides_boat_step(uint64_t world, float ratio) {
     if (fabs(side - v_side) > feel.blocked_slack) side = v_side;
     side *= exp(-dt / feel.slip_time);
     g_set_x = bx * g_speed + bz * side; g_set_z = bz * g_speed - bx * side;
-    float nlv[3] = {(float)g_set_x, lv[1], (float)g_set_z};
+    float nlv[3] = {(float)g_set_x, ride ? (float)ride_vy : lv[1], (float)g_set_z};
     double k = feel.level_time > 0 ? exp(-dt / feel.level_time) : 1;
-    float nav[3] = {(float)(av[0] * k), (float)g_turn, (float)(av[2] * k)};
+    float nav[3] = {ride ? (float)ride_wx : (float)(av[0] * k), (float)g_turn, ride ? (float)ride_wz : (float)(av[2] * k)};
     for (int i = 0; i < 3; i++) if (!isfinite(nlv[i]) || !isfinite(nav[i])) goto out;
     control_mem_poke(g_body + BODY_LIN_VEL, nlv, sizeof nlv);
     control_mem_poke(g_body + BODY_ANG_VEL, nav, sizeof nav);
@@ -564,6 +718,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(top_speed), K(reverse_speed), K(accel_time), K(coast_time), K(brake_time), K(turn_rate), K(turn_time), K(turn_at_rest),
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(moor_damp), K(moor_pull), K(moor_max),
+    K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -606,6 +761,10 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
         control_field_num(r, "x", pose.pos[0]); control_field_num(r, "y", pose.pos[1]); control_field_num(r, "z", pose.pos[2]);
         control_field_num(r, "heading", atan2(bx, bz) * 57.29577951308232);  // (as `pos`: 0 looks along +z, 90 along +x)
+        control_field_num(r, "clock", clock_now());  // the sea's wave clock as the renderer last noted it (0: never)
+        control_field_bool(r, "riding", g_riding);   // the body follows the waves (a wave set loaded, a clock)
+        control_field_num(r, "water", g_ride_h);     // the water's height under the hull, m over still water
+        control_field_num(r, "waves", waves.n);
         control_field_num(r, "speed", pose.vel[0] * bx / hypot(bx, bz) + pose.vel[2] * bz / hypot(bx, bz));
         control_field_num(r, "vy", pose.vel[1]);
         control_field_num(r, "turn", pose.ang[1] * 57.29577951308232);

@@ -27,3 +27,14 @@ typedef struct {
 } TidesBoatState;
 bool tides_boat_state(TidesBoatState *out);
 void tides_boat_sail_set(double sail);  // 0..1
+
+// For our own shaders (Tides water W4; the renderer appends these 16 floats to the per-draw tint at binding 19, so a
+// swapped shader declaring `vec4 ltint[6]` reads them as ltint[2..5]; translated shaders declare [2] and never see them):
+//   [0..2] the boat's body centre (x, y, z), [3] 1 when the boat is found (0: the rest is meaningless)
+//   [4..5] the bow's level direction (x, z), [6] the speed along the bow (m/s), [7] the sea's wave clock (see below)
+//   [8..15] where the body centre was about 1.5, 3, 4.5 and 6 s before (x, z pairs: the wake's path)
+// Safe from any thread (the renderer calls it per draw); a copy, never torn worse than one step old.
+void tides_shader_block(float out[16]);
+// The sea's wave clock: cb4[37][0] of a draw whose swapped vertex shader carries the comment "tides:clock" (the water
+// vertex shaders that move the swell read their time there), noted by the renderer as it draws.
+void tides_note_clock(float clock);

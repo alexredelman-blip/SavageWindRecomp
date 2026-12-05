@@ -122,6 +122,13 @@ typedef struct {
     double wind_deg;      // degrees: the way the wind blows TOWARD, as the heading (0: along +z, 90: along +x)
     double wind_speed;    // m/s
     double wind_world;    // 1: the game's own world wind is set to it every frame (P2 probe: grass, flags, the glider)
+    // the wind catch (BFS 4: "when the sail fills, a short surge, sail snaps taut ... and a slight camera push"): when the
+    // stick asks for most of top speed from slow, a pulse falling from 1 to 0 over fill_time
+    double fill_time;     // s (0: off)
+    double fill_surge;    // share of top speed added to what the stick asks, times the pulse squared (capped at 1.1 x)
+    double fill_kick;     // m/s2: the speed's rate at the moment the sail fills (the spring starts at rest otherwise: no punch)
+    double cam_push;      // m: the camera eased this far toward Link at the pulse's height (default 0: the game holds its orbit
+                          // distance, so the push only flickered a few cm a frame: MEASURED, spike W3_NOTES 57)
     // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3; a stand-in pose made by the renderer, tides_boat.h TidesSeat)
     double seat;          // 1 on, 0 off (he stands, as before)
     double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up)
@@ -136,7 +143,7 @@ static Feel feel = {
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_low = -4.0, .cam_low_time = 2.5,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
-    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0,
+    .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0,
 };
 
@@ -150,6 +157,7 @@ static uint64_t g_body, g_world;        // the raft's body and its world (0: not
 typedef struct { uint64_t world; int list; uint32_t island; int pause; uint64_t best; double best_d; } Search;
 static Search searches[SEARCH_WORLDS];
 static double g_speed, g_speed_vel;     // the speed kept (m/s along the bow) and its spring's rate
+static double g_fill, g_want_prev;      // the wind catch's pulse (1 .. 0), and what the stick asked last step
 static double g_turn, g_turn_vel;       // the turn rate kept (rad/s about +y) and its spring's rate
 static double g_set_x, g_set_z;         // the level velocity set in the last step (world axes)
 static bool g_moored;                   // at rest with nobody at the helm
@@ -166,7 +174,7 @@ static uint64_t pins;
 static _Atomic bool helm_paused;        // at the helm, but the game is not in play (a menu, an event, a dialogue): no steering
 
 // ---- for our shaders (tides_shader_block): two copies, the reader takes the one last finished
-static float g_block[2][20];
+static float g_block[2][24];
 static _Atomic int g_block_cur;
 static _Atomic uint32_t g_clock_bits;  // the sea's wave clock as last noted by the renderer (float bits)
 #define TRAIL_EVERY 0.5                // s of game time between two samples of the wake's path
@@ -183,12 +191,12 @@ void tides_note_clock(float clock) {
 static float clock_now(void) {
     uint32_t b = atomic_load_explicit(&g_clock_bits, memory_order_relaxed); float c; memcpy(&c, &b, 4); return c;
 }
-void tides_shader_block(float out[20]) {
-    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 20 * sizeof(float));
+void tides_shader_block(float out[24]) {
+    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 24 * sizeof(float));
 }
-static void publish(const float b[20]) {
+static void publish(const float b[24]) {
     int n = 1 - atomic_load_explicit(&g_block_cur, memory_order_relaxed);
-    memcpy(g_block[n], b, 20 * sizeof(float));
+    memcpy(g_block[n], b, 24 * sizeof(float));
     atomic_store_explicit(&g_block_cur, n, memory_order_release);
 }
 // The wake's path: the body centre every TRAIL_EVERY s; `back` samples ago (the oldest kept, or now, when there are fewer)
@@ -427,7 +435,7 @@ void tides_boat_step(uint64_t world, float ratio) {
         LOG("[boat] the raft is gone\n");
         g_body = g_world = 0; pose.ok = false; g_speed = g_speed_vel = g_turn = g_turn_vel = g_set_x = g_set_z = 0; g_moored = false;
         atomic_store(&helm, false);
-        float none[20] = {0}; publish(none); trail_n = trail_i = 0;  // (our shaders: no boat)
+        float none[24] = {0}; publish(none); trail_n = trail_i = 0;  // (our shaders: no boat)
     }
     if (!g_body) {
         uint64_t b = find_raft(world);
@@ -468,10 +476,11 @@ void tides_boat_step(uint64_t world, float ratio) {
     // for our shaders: where the boat is, where it points, how fast, the sea's clock, and its path (the wake)
     trail_note(pos, dt);
     {
-        float b[20] = {pos[0], pos[1], pos[2], 1.0f, (float)bx, (float)bz, (float)v_fwd, clock_now()};
+        float b[24] = {pos[0], pos[1], pos[2], 1.0f, (float)bx, (float)bz, (float)v_fwd, clock_now()};
         for (int i = 0; i < 4; i++) trail_at((int)(1.5 * (i + 1) / TRAIL_EVERY + 0.5), pos, &b[8 + 2 * i], &b[9 + 2 * i]);
         double wr = feel.wind_deg * 0.017453292519943295;  // (the wind: the way it blows, its speed, and the sail's height)
         b[16] = (float)sin(wr), b[17] = (float)cos(wr), b[18] = (float)feel.wind_speed, b[19] = (float)g_sail;
+        b[20] = (float)g_fill;
         publish(b);
     }
 
@@ -545,6 +554,18 @@ void tides_boat_step(uint64_t world, float ratio) {
     // held back by something: keep no more speed than the body has (plus a little)
     if (g_speed > v_fwd + feel.blocked_slack) g_speed = v_fwd + feel.blocked_slack, g_speed_vel = 0;
     if (g_speed < v_fwd - feel.blocked_slack) g_speed = v_fwd - feel.blocked_slack, g_speed_vel = 0;
+    {   // the wind catch: the stick asks for most of top speed while the boat is slow: the pulse starts
+        double top = feel.top_speed;
+        if (feel.fill_time > 0 && want >= 0.6 * top && g_want_prev < 0.6 * top && g_speed < 0.3 * top) {
+            g_fill = 1.0;
+            if (g_speed_vel < feel.fill_kick) g_speed_vel = feel.fill_kick;
+        }
+        g_want_prev = want;
+        if (g_fill > 0) {
+            if (want > 0) want = fmin(want + feel.fill_surge * top * g_fill * g_fill, 1.1 * top);
+            g_fill = fmax(0.0, g_fill - dt / fmax(feel.fill_time, 0.05));
+        }
+    }
     double time = fabs(sy) < 0.05 ? feel.coast_time : want * g_speed < 0 || fabs(want) < fabs(g_speed) ? feel.brake_time : feel.accel_time;
     g_speed = spring(g_speed, want, &g_speed_vel, time, dt);
     double share = feel.turn_at_rest + (1 - feel.turn_at_rest) * fmin(1.0, fabs(g_speed) / feel.turn_full_at);
@@ -754,6 +775,17 @@ static void camera_follow(void) {
     double bx = 0, bz = 0, v = stats.last_v;
     for (int i = 0; i < 3; i++) bx += pose.rot[i][0] * feel.bow[i], bz += pose.rot[i][2] * feel.bow[i];
     pthread_mutex_unlock(&lock);
+    {   // the wind catch's camera push (BFS 4): the eye moved toward its target by the change of the push this frame (so a
+        // camera the game holds where we put it ends where it began; one it sets anew each frame takes only the frame's step)
+        static double push_prev;
+        double f = g_fill, push = feel.cam_push * sin(3.14159265 * (1.0 - f)) * (f > 0 ? 1.0 : 0.0), dp = push - push_prev;
+        push_prev = push;
+        double e[3], t[3];
+        if (fabs(dp) > 1e-5 && control_cell_get(&control_cell_camera_eye, e) && control_cell_get(&control_cell_camera_target, t)) {
+            double d[3] = {t[0] - e[0], t[1] - e[1], t[2] - e[2]}, l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (l > 1.0) { for (int i = 0; i < 3; i++) e[i] += d[i] / l * dp; control_cell_set(&control_cell_camera_eye, e); }
+        }
+    }
     {   // the low camera under way (BFS 1): the pitch pulled toward cam_low, the harder the faster (from 2 m/s to top speed)
         uint64_t now = plat_now_ns();
         double dt = cam_low_ns ? fmin(0.1, (double)(now - cam_low_ns) * 1e-9) : 0.0, p[1];
@@ -879,7 +911,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_low), K(cam_low_time), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean),
+    K(wind_deg), K(wind_speed), K(wind_world), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -890,7 +922,7 @@ uint64_t tides_pick(float pos[3]) {
     uint64_t u = atomic_load_explicit(&g_pick_until, memory_order_relaxed);
     if (!u) return 0;
     if (plat_now_ns() > u) { atomic_store(&g_pick_until, 0); return 0; }
-    float b[20];
+    float b[24];
     tides_shader_block(b);
     if (b[3] < 0.5f) return 0;
     pos[0] = b[0], pos[1] = b[1], pos[2] = b[2];
@@ -995,6 +1027,11 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     if (link) {
         control_field_num(r, "link_x", l[0]); control_field_num(r, "link_y", l[1]); control_field_num(r, "link_z", l[2]);
         control_field_num(r, "ride_lean_now", g_ride_lean_deg);
+        control_field_num(r, "fill", g_fill);
+        {   double e[3], t[3];
+            if (control_cell_get(&control_cell_camera_eye, e) && control_cell_get(&control_cell_camera_target, t))
+                control_field_num(r, "cam_dist", sqrt((t[0] - e[0]) * (t[0] - e[0]) + (t[1] - e[1]) * (t[1] - e[1]) + (t[2] - e[2]) * (t[2] - e[2])));
+        }
         control_field_num(r, "seat_w", g_seat_w); control_field_num(r, "seat_lean", g_seat_lean * 57.29577951308232);
         control_field_bool(r, "on_deck", pose.ok && on_deck(l));
     }

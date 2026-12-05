@@ -28,14 +28,15 @@ typedef struct {
 bool tides_boat_state(TidesBoatState *out);
 void tides_boat_sail_set(double sail);  // 0..1
 
-// For our own shaders (Tides water W4; the renderer appends these 20 floats to the per-draw tint at binding 19, so a
-// swapped shader declaring `vec4 ltint[7]` reads them as ltint[2..6]; translated shaders declare [2] and never see them):
+// For our own shaders (Tides water W4; the renderer appends these 24 floats to the per-draw tint at binding 19, so a
+// swapped shader declaring `vec4 ltint[8]` reads them as ltint[2..7]; translated shaders declare [2] and never see them):
 //   [0..2] the boat's body centre (x, y, z), [3] 1 when the boat is found (0: the rest is meaningless)
 //   [4..5] the bow's level direction (x, z), [6] the speed along the bow (m/s), [7] the sea's wave clock (see below)
 //   [8..15] where the body centre was about 1.5, 3, 4.5 and 6 s before (x, z pairs: the wake's path)
 //   [16..17] the way the wind blows (level, unit x, z), [18] its speed (m/s), [19] the sail's height (0 down .. 1 up)
+//   [20] the wind catch (BFS 4): 1 when the sail fills from slow, falling to 0 over feel.fill_time; [21..23] spare
 // Safe from any thread (the renderer calls it per draw); a copy, never torn worse than one step old.
-void tides_shader_block(float out[20]);
+void tides_shader_block(float out[24]);
 // The sea's wave clock: cb4[37][0] of a draw whose swapped vertex shader carries the comment "tides:clock" (the water
 // vertex shaders that move the swell read their time there), noted by the renderer as it draws.
 void tides_note_clock(float clock);

@@ -8313,9 +8313,9 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
     if (p->has_tint[set]) {
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 19,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        // (Tides water W4) the tint's 8 floats, then the boat's 20 for our own shaders (tides_shader_block): translated
+        // (Tides water W4) the tint's 8 floats, then the boat's 24 for our own shaders (tides_shader_block): translated
         // shaders declare `vec4 ltint[2]` and read the first 32 bytes only
-        float blk[28];
+        float blk[32];
         if (tint) memcpy(blk, tint, 8 * sizeof(float));
         else memset(blk, 0, 8 * sizeof(float));
         tides_shader_block(blk + 8);

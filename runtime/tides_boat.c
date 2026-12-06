@@ -1104,6 +1104,7 @@ uint64_t tides_drawset(void) {
     return u;
 }
 static float g_pick_at[3]; static bool g_pick_use_at;  // (boat pickat: round a given point instead of the boat)
+float tides_pick_box[6]; int tides_pick_box_on;      // (boat pickbox: every draw standing inside a box)
 uint64_t tides_pick(float pos[3]) {
     uint64_t u = atomic_load_explicit(&g_pick_until, memory_order_relaxed);
     if (!u) return 0;
@@ -1197,7 +1198,18 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_str(r, "status", "listing: 2 s of the main view's shader pairs, as [boat draws] lines in the log");
         return;
     }
+    if (argc == 8 && !strcmp(argv[1], "pickbox")) {  // (debugging: every draw whose matrix stands inside x0 x1 y0 y1 z0 z1)
+        for (int i = 0; i < 6; i++) tides_pick_box[i] = strtof(argv[2 + i], NULL);
+        g_pick_at[0] = 0.5f * (tides_pick_box[0] + tides_pick_box[1]); g_pick_at[1] = 0.5f * (tides_pick_box[2] + tides_pick_box[3]);
+        g_pick_at[2] = 0.5f * (tides_pick_box[4] + tides_pick_box[5]);
+        g_pick_use_at = true; tides_pick_box_on = 1;
+        LOG("[boat pick] box %.1f %.1f  %.1f %.1f  %.1f %.1f\n", tides_pick_box[0], tides_pick_box[1], tides_pick_box[2], tides_pick_box[3], tides_pick_box[4], tides_pick_box[5]);
+        atomic_store(&g_pick_until, plat_now_ns() + 2000000000ull);
+        control_field_str(r, "status", "picking: 2 s of the draws standing in that box, as [boat pick] lines in the log");
+        return;
+    }
     if (argc == 5 && !strcmp(argv[1], "pickat")) {  // (debugging: as pick, round the point x y z)
+        tides_pick_box_on = 0;
         for (int i = 0; i < 3; i++) g_pick_at[i] = strtof(argv[2 + i], NULL);
         g_pick_use_at = true;
         LOG("[boat pick] round %.2f %.2f %.2f\n", g_pick_at[0], g_pick_at[1], g_pick_at[2]);   // (a mark: where each window starts)
@@ -1206,7 +1218,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         return;
     }
     if (argc == 2 && !strcmp(argv[1], "pick")) {
-        g_pick_use_at = false;
+        g_pick_use_at = false; tides_pick_box_on = 0;
         atomic_store(&g_pick_until, plat_now_ns() + 2000000000ull);
         control_field_str(r, "status", "picking: 2 s of the boat's draws, as [boat pick] lines in the log");
         return;

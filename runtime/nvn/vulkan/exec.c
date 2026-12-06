@@ -3341,7 +3341,7 @@ static void tides_drawset_draw(const Prog *pr, const CmdRec *r, uint64_t stamp) 
 // (Tides boat, debugging) `boat pick`: a draw whose vertex constants hold a 3 x 4 matrix with its translation within 6 m
 // of the boat is logged once per (shaders, buffer): the boat's own draws (and Link's, standing on it).
 static void tides_pick_draw(const Prog *pr, const CmdRec *r, const float bp[3], uint64_t stamp) {
-    static struct { uint64_t vs, fs; int b, x, y, z; } seen[128];
+    static struct { uint64_t vs, fs; int b, x, y, z; } seen[512];
     static int nseen;
     static uint64_t last;
     if (stamp != last) { last = stamp; nseen = 0; }
@@ -3354,11 +3354,16 @@ static void tides_pick_draw(const Prog *pr, const CmdRec *r, const float bp[3], 
         uint32_t n = (uint32_t)(u.size > 0x2000 ? 0x2000 : u.size) / 4;
         const float *f = (const float *)(uintptr_t)u.addr;
         for (uint32_t k = 3; k + 8 < n; k++) {
-            if (!(fabsf(f[k] - bp[0]) < 6.0f && fabsf(f[k + 4] - bp[1]) < 6.0f && fabsf(f[k + 8] - bp[2]) < 6.0f)) continue;
+            if (tides_pick_box_on) {   // (pickbox: a translation inside the box, under a plausible 3 x 3 part)
+                const float *B = tides_pick_box;
+                if (!(f[k] >= B[0] && f[k] <= B[1] && f[k + 4] >= B[2] && f[k + 4] <= B[3] && f[k + 8] >= B[4] && f[k + 8] <= B[5])) continue;
+                float rr = fabsf(f[k - 3]) + fabsf(f[k - 2]) + fabsf(f[k - 1]);
+                if (!(rr > 0.05f && rr < 200.0f && fabsf(f[k + 1]) + fabsf(f[k + 2]) + fabsf(f[k + 3]) < 600.0f)) continue;
+            } else if (!(fabsf(f[k] - bp[0]) < 6.0f && fabsf(f[k + 4] - bp[1]) < 6.0f && fabsf(f[k + 8] - bp[2]) < 6.0f)) continue;
             int qx = (int)lrintf(f[k] * 10), qy = (int)lrintf(f[k + 4] * 10), qz = (int)lrintf(f[k + 8] * 10);
             int i = 0;
             while (i < nseen && !(seen[i].vs == vs && seen[i].fs == fs && seen[i].b == b && seen[i].x == qx && seen[i].y == qy && seen[i].z == qz)) i++;
-            if (i == nseen && nseen < 128) {
+            if (i == nseen && nseen < 512) {
                 seen[nseen].vs = vs, seen[nseen].fs = fs, seen[nseen].b = b, seen[nseen].x = qx, seen[nseen].y = qy, seen[nseen].z = qz, nseen++;
                 LOG("[boat pick] vs %016llx fs %016llx: ubo %d +0x%x (of 0x%llx) at %.2f %.2f %.2f; x %llu %llu %llu; viewport %.0f %.0f\n",
                     (unsigned long long)vs, (unsigned long long)fs, b, (unsigned)k * 4, (unsigned long long)u.size, f[k], f[k + 4], f[k + 8],

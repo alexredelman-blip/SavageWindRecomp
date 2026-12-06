@@ -43,6 +43,10 @@ void tides_note_clock(float clock);
 // (debugging) `boat pick`: for 2 s the renderer logs the shaders of every draw whose constants hold a matrix standing at
 // the boat (finding the boat's own draws). Nonzero while a pick runs (its stamp), with the boat's place.
 uint64_t tides_pick(float pos[3]);
+// (debugging) `boat pickbox x0 x1 y0 y1 z0 z1`: as pick, every draw whose matrix stands inside that box (tides_pick_box[6];
+// tides_pick_box_on while such a pick runs).
+extern float tides_pick_box[6];
+extern int tides_pick_box_on;
 // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3). A stand-in pose until the authored clip (plan AN-N01): the
 // renderer moves the game's own skinning matrices of Link's models (nvn/vulkan/exec.c, tides_seat_patch): his hips onto
 // the bench facing the bow, the thighs forward, the knees bent, the feet flat; everything else on him follows his hips.

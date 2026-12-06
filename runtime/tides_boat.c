@@ -160,6 +160,10 @@ typedef struct {
     double seat_lean;     // degrees: his upper body leans into a turn this much at full rudder (plan AN-N01: the spine, max 18)
     double seat_arm;      // degrees: his upper arms swung forward from where the game's animation has them
     double seat_elbow;    // degrees: his elbows bent further (with seat_arm: the hands rest toward his knees)
+    // (the Director's fix list 6 Dec item 5) at the helm Link faces the bow, so his arrow on the minimap and the map
+    // screen follows the boat's heading: which of his facing fields are kept on the bow (bits: 1 his yaw, 2 his matrices;
+    // 0: none, as before; face_link below)
+    double face_bow;
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -170,6 +174,7 @@ static Feel feel = {
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .prompt_deck = 0.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
+    .face_bow = 3.0,
 };
 
 // ---- state
@@ -1055,6 +1060,65 @@ static void sound_frame(void) {
     fov_frame(st.dt, st.speed, st.active);
 }
 
+// (the Director's fix list 6 Dec item 5) Link's arrow on the minimap and the map screen. At the helm the game's Link stands
+// still (his stick is the helm's), so he keeps the facing he had when he took it while the boat turns under him: the
+// arrow pointed that way whatever the bow did (MEASURED: spike pt_seat_probe.py, run "before"). His facing lives in the
+// player object (1.9.0; found by dumping it with him walking toward 0 and toward 90 degrees on the shore, the same tool):
+//   +0x398 and +0x1b18: two 3 x 4 matrices (rows) with his place as their translation and his facing as their rotation;
+//   +0x1fac: his facing in degrees (0 along +z, 90 along +x, as `pos` gives yaw).
+// At the helm all three are set to the bow each frame (feel face_bow: bit 1 the angle, bit 2 the matrices), only while
+// they agree with each other and his place (the fields checked each time: a game update that moved them, or another
+// version's layout, is never written over). Seated, the renderer turns his body from his own facing to the bow anyway,
+// so the seat looks the same either way; left at the helm's end, he faces the bow (where he sat).
+#define FACE_MTX_A 0x398
+#define FACE_MTX_B 0x1b18
+#define FACE_YAW 0x1fac
+static uint64_t g_face_writes, g_face_refused;
+static bool g_face_checked;        // the three agreed when this turn at the helm began (cleared off the helm)
+static bool face_player(uint64_t *player) {
+    if (!g_site.player_info || !g_game_version || strcmp(g_game_version, "1.9.0")) return false;
+    uint64_t pinfo = 0;
+    return control_mem_peek(g_site.player_info, &pinfo, 8) && pinfo >= HEAP_BASE && control_mem_peek(pinfo + 0x60, player, 8) &&
+           *player >= HEAP_BASE;
+}
+static bool face_mtx_ok(const float m[12], const double link[3], double *yaw) {
+    for (int i = 0; i < 12; i++) if (!isfinite(m[i])) return false;
+    if (fabs(m[3] - link[0]) > 1.0 || fabs(m[7] - link[1]) > 2.0 || fabs(m[11] - link[2]) > 1.0) return false;
+    if (fabs(m[5] - 1.0f) > 0.02f || fabs(m[1]) > 0.02f || fabs(m[9]) > 0.02f) return false;  // (level: his up is the world's)
+    *yaw = atan2(m[2], m[10]) * 57.29577951308232;  // (his front, the third column)
+    return true;
+}
+static void face_link(double heading_deg) {
+    uint64_t player = 0;
+    double link[3], ya = 0, yb = 0;
+    float a[12], b[12], yaw = 0;
+    int mode = (int)lround(feel.face_bow);
+    if (!face_player(&player) || !control_cell_get(&control_cell_player_pos, link)) return;
+    // (the angle and the matrices must agree when a turn at the helm begins, before anything is written; after that each
+    // is checked on its own, as a mode may write only one of them)
+    if (!control_mem_peek(player + FACE_MTX_A, a, sizeof a) || !control_mem_peek(player + FACE_MTX_B, b, sizeof b) ||
+        !control_mem_peek(player + FACE_YAW, &yaw, 4) || !face_mtx_ok(a, link, &ya) || !face_mtx_ok(b, link, &yb) ||
+        !isfinite(yaw) || fabs(yaw) > 360.0f ||
+        (!g_face_checked && (fabs(remainder(ya - yaw, 360.0)) > 2.0 || fabs(remainder(yb - yaw, 360.0)) > 2.0))) {
+        if (g_face_refused++ < 4) LOG("[boat] Link's facing fields do not agree (%.1f %.1f %.1f): not written\n", ya, yb, (double)yaw);
+        return;
+    }
+    g_face_checked = true;
+    if (mode <= 0 || fabs(remainder(heading_deg - yaw, 360.0)) < 0.01) return;
+    double r = heading_deg * 0.017453292519943295, c = cos(r), s = sin(r);
+    // a turn about the vertical: his front (third column) along (sin, 0, cos), his side (first column) along (cos, 0, -sin)
+    float rot[3][3] = {{(float)c, 0.0f, (float)s}, {0.0f, 1.0f, 0.0f}, {(float)-s, 0.0f, (float)c}};
+    if (mode & 2) {
+        for (int k = 0; k < 2; k++) {
+            float *m = k ? b : a;
+            for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++) m[4 * row + col] = rot[row][col];
+            control_mem_poke(player + (k ? FACE_MTX_B : FACE_MTX_A), m, sizeof a);
+        }
+    }
+    if (mode & 1) { float v = (float)remainder(heading_deg, 360.0); control_mem_poke(player + FACE_YAW, &v, 4); }
+    g_face_writes++;
+}
+
 void tides_boat_frame(void) {
     prompt_frame();
     world_wind();
@@ -1063,13 +1127,21 @@ void tides_boat_frame(void) {
     for (int i = 0; i < g_nhold; i++) control_mem_poke(g_hold[i].addr, &g_hold[i].v, 4);
     double l[3], p[3];
     if (!atomic_load_explicit(&helm, memory_order_relaxed)) {  // (standing up: the last 0.3 s of the seat, where he is now)
-        cam_have = false;
+        cam_have = false; g_face_checked = false;
         seat_publish(g_seat_w > 0.0 && link_local(l, p) ? p : NULL, false);
         return;
     }
     if (!link_local(l, p)) { seat_publish(NULL, false); return; }
     if (!by_deck(l)) { seat_publish(p, false); tides_boat_helm_set(false); return; }
     seat_publish(p, true);
+    if (feel.face_bow > 0.5) {
+        double fx = 0, fz = 0;
+        pthread_mutex_lock(&lock);
+        bool ok = pose.ok;
+        for (int i = 0; i < 3; i++) fx += pose.rot[i][0] * feel.bow[i], fz += pose.rot[i][2] * feel.bow[i];
+        pthread_mutex_unlock(&lock);
+        if (ok && hypot(fx, fz) > 0.2) face_link(atan2(fx, fz) * 57.29577951308232);
+    }
     camera_follow();
     double dx = l[0] - helm_local[0], dz = l[2] - helm_local[2];
     if (feel.pin_slack <= 0 || dx * dx + dz * dz <= feel.pin_slack * feel.pin_slack) return;
@@ -1089,7 +1161,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_lag), K(fov_kick), K(fov_fill), K(fov_time), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow), K(face_bow),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -1293,6 +1365,15 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         control_field_bool(r, "on_deck", pose.ok && on_deck(l));
     }
     control_field_int(r, "pins", (int64_t)pins);
+    {   // (item 5) Link's facing as the game holds it now (degrees, as heading), and the facing writes
+        uint64_t pl = 0; float fy = 0, fm[12];
+        if (face_player(&pl) && control_mem_peek(pl + FACE_YAW, &fy, 4)) control_field_num(r, "link_face", fy);
+        if (pl && control_mem_peek(pl + FACE_MTX_A, fm, sizeof fm)) control_field_num(r, "link_face_mtx", atan2(fm[2], fm[10]) * 57.29577951308232);
+        control_field_int(r, "face_writes", (int64_t)g_face_writes); control_field_int(r, "face_refused", (int64_t)g_face_refused);
+        uint64_t st[4]; tides_seat_stats(st);   // (item 2) how his other palettes were seated
+        control_field_int(r, "seat_exact", (int64_t)st[0]); control_field_int(r, "seat_moved", (int64_t)st[1]);
+        control_field_int(r, "seat_upper", (int64_t)st[2]); control_field_int(r, "seat_pal", (int64_t)st[3]);
+    }
     control_field_bool(r, "helm_paused", atomic_load(&helm_paused));
     control_field_num(r, "stick_x", atomic_load(&in_x) / 32767.0); control_field_num(r, "stick_y", atomic_load(&in_y) / 32767.0);
     control_field_int(r, "cam_turns", (int64_t)cam_turns);

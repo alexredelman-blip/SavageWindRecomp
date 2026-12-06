@@ -5359,18 +5359,45 @@ static bool tides_swim_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     *out = m->d;
     return true;
 }
+// (Tides, the Director's fix list 6 Dec item 2) Which palettes are on him, and what each of their matrices gets. Measured
+// at the helm (spike notes/prep/playtest/pt_seat_probe.py, the draw pick round him): besides his body's palette (111
+// matrices, the first at his root) he wears a 14-matrix palette whose first matrix is the body's own (his legs without
+// armour), a 3-matrix one at his root, a 50-matrix one (his hair) whose first matrix stands 0.64 m to his side, and
+// single-matrix ones 1.2 to 1.7 m up (the weapons, the shield and the bow on his back). The old test (first matrix within
+// 0.6 m across and 1 m up) left the hair and the back gear standing where his head and back were, and gave the legs'
+// palette only the hips' move, so they hung straight down through the hull. Now: a palette is on him when its first
+// matrix is a rigid one (rows of unit length) within 0.9 m across and 0.6 m below to 2.3 m above his root (the draw pick
+// found nothing else there: the boat's own matrices stand at its centre, 1.3 m away). Each of its matrices that is one of
+// the body's (a palette of another model on the same skeleton holds the same bone's matrix) gets what that body matrix
+// got (the thigh, shin and foot bends, the arms, the lean); any other (the hair, the gear) gets the upper body's move.
+// The body's matrices are kept from its latest draw; a palette drawn before the body in a frame is matched against the
+// one before, moved by where his root went since (stats: `boat` seat_exact, seat_moved, seat_upper).
+#define TS_BODY 111
+static float ts_bS[TS_BODY][3][4], ts_bG[TS_BODY][3][4], ts_b_link[3];
+static int ts_b_n;
+static uint64_t ts_b_frame;
+static _Atomic uint64_t ts_cnt[4];  // matrices matched exactly (this frame's body), matched moved (an earlier body), upper only; palettes
+void tides_seat_stats(uint64_t out[4]) { for (int i = 0; i < 4; i++) out[i] = atomic_load_explicit(&ts_cnt[i], memory_order_relaxed); }
+static bool ts_on_link(const float *g, const float link[3]) {
+    float dx = g[3] - link[0], dy = g[7] - link[1], dz = g[11] - link[2];
+    if (!(dx * dx + dz * dz <= 0.81f && dy >= -0.6f && dy <= 2.3f)) return false;
+    for (int r = 0; r < 3; r++) {
+        float l2 = g[4 * r] * g[4 * r] + g[4 * r + 1] * g[4 * r + 1] + g[4 * r + 2] * g[4 * r + 2];
+        if (!(l2 > 0.64f && l2 < 1.56f)) return false;
+    }
+    return true;
+}
 static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
     TidesSeat s;
     if (!tides_seat(&s)) return tides_swim_patch(addr, bound, size, out);
     if (bound < 48 || size < 48) return false;
     const float *g = (const float *)(uintptr_t)addr;
-    float dx = g[3] - s.link[0], dy = g[7] - s.link[1], dz = g[11] - s.link[2];
-    if (dx * dx + dz * dz > 0.36f || fabsf(dy) > 1.0f) return false;
+    if (!ts_on_link(g, s.link)) return false;
     static struct { uint64_t addr, size, gen, serial, seq; VkDescriptorBufferInfo d; } memo[8];
     __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
     uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), seq = vk_pending_seq();
     if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq) { *out = m->d; return true; }
-    bool body = bound == 111 * 48;
+    bool body = bound == TS_BODY * 48;
     const float (*S)[3][4] = (const float (*)[3][4])g;
     if (body) {
         for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) ts_facing[r][c] = S[83][r][c];  // (Waist)
@@ -5403,8 +5430,46 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     memcpy(buf, g, nb);
     float (*D)[3][4] = (float (*)[3][4])buf;
     int n = (int)((bound < nb ? bound : nb) / 48);
-    for (int i = 0; i < n; i++) ts_mul(!body || i <= 82 || i >= 108 ? upper : up, S[i], D[i]);  // (body: 0..82 Spine_1's tree, 108.. Head)
-    if (body && n == 111) {
+    if (!body) {
+        // another palette on him: each matrix that is one of the body's gets the body's move for it, the rest the upper
+        // body's. Matched against the body's latest draw; from an earlier frame, its matrices and moves are carried to
+        // where his root is now (a shift: the boat moves him, his pose barely changes in a frame).
+        bool fresh = ts_b_n == TS_BODY && ts_b_frame == renderer_present_count();
+        float sh[3] = {s.link[0] - ts_b_link[0], s.link[1] - ts_b_link[1], s.link[2] - ts_b_link[2]};
+        if (fresh) sh[0] = sh[1] = sh[2] = 0;
+        uint64_t ne = 0, nm = 0, nu = 0;
+        for (int j = 0; j < n; j++) {
+            int best = -1; float be = 1e30f;
+            for (int i = 0; ts_b_n == TS_BODY && i < TS_BODY; i++) {
+                float err = 0;
+                for (int r = 0; r < 3 && err < be; r++)
+                    for (int c = 0; c < 4; c++) err += fabsf(S[j][r][c] - ts_bS[i][r][c] - (c == 3 ? sh[r] : 0.0f));
+                if (err < be) be = err, best = i;
+            }
+            if (best >= 0 && be < (fresh ? 2e-3f : 0.06f)) {
+                float Gs[3][4];  // (the body's move carried by the shift: T(sh) G T(-sh))
+                for (int r = 0; r < 3; r++) {
+                    for (int c = 0; c < 4; c++) Gs[r][c] = ts_bG[best][r][c];
+                    Gs[r][3] += sh[r] - (Gs[r][0] * sh[0] + Gs[r][1] * sh[1] + Gs[r][2] * sh[2]);
+                }
+                ts_mul(Gs, S[j], D[j]);
+                if (fresh) ne++; else nm++;
+            } else {
+                ts_mul(upper, S[j], D[j]);
+                nu++;
+            }
+        }
+        atomic_fetch_add_explicit(&ts_cnt[0], ne, memory_order_relaxed); atomic_fetch_add_explicit(&ts_cnt[1], nm, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ts_cnt[2], nu, memory_order_relaxed); atomic_fetch_add_explicit(&ts_cnt[3], 1, memory_order_relaxed);
+        *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
+        m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
+        *out = m->d;
+        return true;
+    }
+    // the body: each matrix's move (G), then D = G S; the moves and the matrices are kept for his other palettes
+    static float Gi[TS_BODY][3][4];
+    for (int i = 0; i < n && i < TS_BODY; i++) memcpy(Gi[i], i <= 82 || i >= 108 ? upper : up, sizeof Gi[i]);  // (0..82 Spine_1's tree, 108.. Head)
+    if (n == TS_BODY) {
         float ax[3] = {-xl[0], -xl[1], -xl[2]};  // (turning about it swings a hanging leg forward)
         static const float bind[2][3][3] = {{{0.112f, 0.886f, 0.017f}, {0.112f, 0.466f, 0.017f}, {0.112f, 0.117f, -0.014f}},
                                             {{-0.112f, 0.886f, 0.017f}, {-0.112f, 0.466f, 0.017f}, {-0.112f, 0.117f, -0.014f}}};
@@ -5418,10 +5483,10 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
             ts_mul(up, Rh, t1);                    // the thigh
             ts_mul(t1, Rk, t2);                    // the shin
             ts_mul(t2, Ra, t3);                    // the foot, level again
-            ts_mul(t1, S[b], D[b]);
-            float t4[3][4]; ts_mul(t1, Rkh, t4); ts_mul(t4, S[b + 1], D[b + 1]);  // (Knee: the kneecap's helper, half)
-            ts_mul(t2, S[b + 2], D[b + 2]); ts_mul(t2, S[b + 3], D[b + 3]);
-            ts_mul(t3, S[b + 4], D[b + 4]); ts_mul(t3, S[b + 5], D[b + 5]);
+            memcpy(Gi[b], t1, sizeof t1);
+            float t4[3][4]; ts_mul(t1, Rkh, t4); memcpy(Gi[b + 1], t4, sizeof t4);  // (Knee: the kneecap's helper, half)
+            memcpy(Gi[b + 2], t2, sizeof t2); memcpy(Gi[b + 3], t2, sizeof t2);
+            memcpy(Gi[b + 4], t3, sizeof t3); memcpy(Gi[b + 5], t3, sizeof t3);
             {   // his arms: the upper arm (Arm_1's tree) swung forward about the shoulder, the forearm and hand (Arm_2's)
                 // bent further about the elbow, both on top of the game's own arm pose and the lean (upper)
                 static const int a1[2] = {3, 26}, a2end[2] = {23, 46};
@@ -5431,16 +5496,22 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
                 ts_pt(S[u], sh[side], sp); ts_pt(S[u + 2], el[side], ep);
                 ts_rot(ax, s.arm * e, sp, Rs); ts_rot(ax, s.elbow * e, ep, Re);
                 ts_mul(upper, Rs, ua); ts_mul(ua, Re, fa);
-                ts_mul(ua, S[u], D[u]); ts_mul(ua, S[u + 1], D[u + 1]);
-                for (int k = u + 2; k <= a2end[side]; k++) ts_mul(fa, S[k], D[k]);
+                memcpy(Gi[u], ua, sizeof ua); memcpy(Gi[u + 1], ua, sizeof ua);
+                for (int k = u + 2; k <= a2end[side]; k++) memcpy(Gi[k], fa, sizeof fa);
             }
             if (side == 0) {  // (Belt_A: the tassel at his front left lies along the thigh)
                 float Rh2[3][4], t5[3][4]; ts_rot(ax, 0.5f * s.hip, hp, Rh2); ts_mul(up, Rh2, t5);
-                ts_mul(t5, S[84], D[84]); ts_mul(t1, S[85], D[85]); ts_mul(t1, S[86], D[86]);
+                memcpy(Gi[84], t5, sizeof t5); memcpy(Gi[85], t1, sizeof t1); memcpy(Gi[86], t1, sizeof t1);
             }
         }
     }
-    *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
+    for (int i = 0; i < n && i < TS_BODY; i++) ts_mul(Gi[i], S[i], D[i]);
+    if (n == TS_BODY) {  // (kept for his other palettes: ts_on_link above)
+        memcpy(ts_bS, S, sizeof ts_bS); memcpy(ts_bG, Gi, sizeof ts_bG);
+        for (int i = 0; i < 3; i++) ts_b_link[i] = s.link[i];
+        ts_b_n = TS_BODY; ts_b_frame = renderer_present_count();
+    }
+    *m =(__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
     m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
     *out = m->d;
     return true;

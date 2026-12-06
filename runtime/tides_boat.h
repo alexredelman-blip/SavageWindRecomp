@@ -61,6 +61,9 @@ typedef struct {
     float arm, elbow;      // radians: his upper arms swung forward, his elbows bent further (hands toward his knees)
 } TidesSeat;
 bool tides_seat(TidesSeat *out);
+// (the renderer) how Link's other palettes were seated so far: matrices matched to this frame's body, matched to an
+// earlier frame's body, given the upper body's move alone; and palettes (`boat` seat_exact, seat_moved, seat_upper, seat_pal)
+void tides_seat_stats(uint64_t out[4]);
 // Link swimming in the sea rides the swell our shaders draw (BOAT_FEEL_SPEC 6, 5 Dec): the game's own water is flat, so
 // the renderer lifts and tilts all of Link's models (tides_seat_patch, as the seat) by the swell at his place.
 typedef struct {

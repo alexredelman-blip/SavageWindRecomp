@@ -343,6 +343,10 @@ PATCHES = {
     # ---- TeraTree (the sections' trees outside the units): the tree manager's slots are a fixed 10 x 8 sections of 16
     # cells; a tree past the old grid has no slot (the game crashed adding one, 8 Dec run r3) and is left out. NOT
     # DONE: growing that manager (0x700122c8f8.., slots by 0x700122cc68) and the tree lists (0x70013c7580..)
+    # (the count pass before it, which also registers the tree with the tree lists: the same rule, or the counts and the
+    # trees disagree: that was the GPU running out of memory, runs r5 and t1)
+    0x700122c3c8: raw(0xfc1a0fe8, '{ extern int rt_tides_world_old_grid(uint64_t); if (!rt_tides_world_old_grid(c->x[2])) '
+                                  '{ c->x[0] = 0; return; } uint64_t ea = c->sp - 0x60; ST64(ea, (uint64_t)c->v[8]); c->sp = ea; }'),   # str d8, [sp, #-0x60]!
     0x700122c8f8: raw(0xd10243ff, '{ extern int rt_tides_world_old_grid(uint64_t); if (!rt_tides_world_old_grid(c->x[2])) '
                                   '{ c->x[0] = 0xffffffffu; return; } c->sp -= 0x90; }'),          # sub sp, sp, #0x90
     # ---- the map screen's pin: a place inside the world

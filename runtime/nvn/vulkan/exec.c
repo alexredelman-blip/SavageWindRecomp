@@ -4667,6 +4667,211 @@ static const NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
     return &((NvnTexEntry *)st.tpool->entries)[tic];
 }
 
+// ---- (Tides, ACCEPTANCE_GATES G01b) `waterh <x> <z>`: the still water surface as the sea's own vertex shaders place it.
+// Read in the water's vertex shaders (the translations our swapped ones are made from; spike W3_NOTES 21.1): a tile's
+// vertex has tile coordinates (lx, lz) in 0..1, its world place is (lx, lz) x cb7[25][0] + cb7[25][2..3]; the water
+// height is the first channel of the array texture t1 at layer cb7[27][0], uv = (lx, lz) x cb7[29][0..1] + cb7[29][2..3],
+// times cb6[0][1]; toward the tile's edge (morph = saturate(max(|lx - .5|, |lz - .5|) x cb7[28][2] + cb7[28][3])) it is
+// blended with the parent tile's (cb8's layer and uv, by way of cb7[26]); the ground under it is t0's first channel at
+// layer cb7[7][0], level cb7[7][1] + 1, uv = (world - cb7[5][2..3]) / cb7[5][0] x cb7[9][0..1] + cb7[9][2..3], times the
+// same cb6[0][1]. While a window is open (tides_waterh_want) every draw of those shaders leaves these rows and where
+// its two textures' texels are in the game's memory; a query then does the shader's sum for one point on the CPU. The
+// texels are read from the game's own storage (CPU-filled textures: the terrain's height tiles are); a texture the
+// GPU owns cannot be read this way and is reported (tex_ok false, why).
+typedef struct { uint64_t addr, stride; TexLayout layout; uint32_t format, flags, target; int gpu_owned, have; } TwTex;
+typedef struct { float c7[8][4], c8[8][4], c9[4], c10[4], hs; TwTex t[2]; } TwDraw;
+static const int tw_rows[8] = {5, 7, 9, 25, 26, 27, 28, 29};
+enum { TW5, TW7, TW9, TW25, TW26, TW27, TW28, TW29 };
+#define TW_MAX 1024
+static struct { uint64_t frame; int n; TwDraw d[TW_MAX]; } tw_build, tw_done;
+static bool tw_have;
+static pthread_mutex_t tw_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool tw_range_ok(Range u, uint64_t need) { return u.addr >= GUEST_LO && u.size >= need && u.addr + need <= GUEST_HI; }
+static void tides_waterh_draw(const Prog *pr) {
+    Range u6 = st.ubuf[0][3], u7 = st.ubuf[0][4], u8 = st.ubuf[0][5], u9 = st.ubuf[0][6], u10 = st.ubuf[0][7];
+    if (!tw_range_ok(u6, 16) || !tw_range_ok(u7, 30 * 16)) return;
+    uint64_t f = renderer_present_count();
+    pthread_mutex_lock(&tw_lock);
+    if (tw_build.frame != f) {
+        if (tw_build.n) { memcpy(&tw_done, &tw_build, offsetof(__typeof__(tw_build), d) + (size_t)tw_build.n * sizeof(TwDraw)); tw_have = true; }
+        tw_build.frame = f; tw_build.n = 0;
+    }
+    if (tw_build.n < TW_MAX) {
+        TwDraw *d = &tw_build.d[tw_build.n];
+        memset(d, 0, sizeof *d);
+        const float *c7 = (const float *)(uintptr_t)u7.addr;
+        for (int i = 0; i < 8; i++) memcpy(d->c7[i], c7 + 4 * tw_rows[i], 16);
+        if (tw_range_ok(u8, 30 * 16)) { const float *c8 = (const float *)(uintptr_t)u8.addr; for (int i = 0; i < 8; i++) memcpy(d->c8[i], c8 + 4 * tw_rows[i], 16); }
+        if (tw_range_ok(u9, 16)) memcpy(d->c9, (const void *)(uintptr_t)u9.addr, 16);
+        if (tw_range_ok(u10, 16)) memcpy(d->c10, (const void *)(uintptr_t)u10.addr, 16);
+        memcpy(&d->hs, (const float *)(uintptr_t)u6.addr + 1, 4);
+        // (the two textures in the order of their handles: t0 the ground's heights, t1 the water's)
+        int order[2] = {-1, -1};
+        for (int i = 0; i < pr->vi->ntex && i < 64; i++) {
+            if (order[0] < 0 || pr->vi->tex[i].handle_offset < pr->vi->tex[order[0]].handle_offset) { order[1] = order[0]; order[0] = i; }
+            else if (order[1] < 0 || pr->vi->tex[i].handle_offset < pr->vi->tex[order[1]].handle_offset) order[1] = i;
+        }
+        for (int k = 0; k < 2; k++) {
+            NvnTexture *t = order[k] >= 0 ? shader_texture_object(0, (ShaderTexture *)&pr->vi->tex[order[k]]) : NULL;
+            if (!t) continue;
+            uint64_t addr = t->addr;
+            if (addr < GUEST_LO && t->pool && t->pool->storage) addr = t->pool->storage + t->pool_offset;
+            d->t[k] = (TwTex){.addr = addr, .stride = t->stride, .layout = t->layout, .format = t->format, .flags = t->flags,
+                              .target = t->target, .gpu_owned = t->backend ? ((TexBackend *)t->backend)->gpu_owned : 0, .have = 1};
+        }
+        tw_build.n++;
+    }
+    pthread_mutex_unlock(&tw_lock);
+}
+// one level of one layer as rows of texels (block-linear storage is unswizzled once and kept while the frame is)
+static struct { uint64_t addr, frame; uint32_t layer, lv, w, h, bpb; uint8_t *px; } tw_cache[24];
+static void tw_cache_drop(void) { for (int i = 0; i < 24; i++) { free(tw_cache[i].px); tw_cache[i].px = NULL; tw_cache[i].addr = 0; } }
+static float tw_half(uint16_t h) {
+    int e = (h >> 10) & 31, m = h & 1023; float v;
+    if (e == 0) v = ldexpf((float)m, -24); else if (e == 31) v = m ? NAN : INFINITY; else v = ldexpf((float)(m + 1024), e - 25);
+    return h & 0x8000 ? -v : v;
+}
+static bool tw_fetch(const TwTex *t, uint32_t layer, uint32_t lv, float u, float v, float out[4], char why[96]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!t->have) { snprintf(why, 96, "no texture bound"); return false; }
+    const FormatInfo *fi = t->layout.fmt;
+    VkFormat vf = vk_format(t->format);
+    int ch = 0, kind = 0;  // kind: 1 unorm16, 2 half, 3 float32
+    switch (vf) {
+    case VK_FORMAT_R16_UNORM: ch = 1; kind = 1; break;
+    case VK_FORMAT_R16G16_UNORM: ch = 2; kind = 1; break;
+    case VK_FORMAT_R16G16B16A16_UNORM: ch = 4; kind = 1; break;
+    case VK_FORMAT_R16_SFLOAT: ch = 1; kind = 2; break;
+    case VK_FORMAT_R16G16_SFLOAT: ch = 2; kind = 2; break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: ch = 4; kind = 2; break;
+    case VK_FORMAT_R32_SFLOAT: ch = 1; kind = 3; break;
+    default: break;
+    }
+    uint32_t bpt = kind == 3 ? 4u * (uint32_t)ch : 2u * (uint32_t)ch;
+    if (!kind || !fi || fi->bpb != bpt) { snprintf(why, 96, "format %#x is not one read here", t->format); return false; }
+    if (t->gpu_owned) { snprintf(why, 96, "the texture (format %#x, %ux%u) is GPU-owned: not in the game's memory", t->format, t->layout.width, t->layout.height); return false; }
+    uint32_t layers = t->layout.layers ? t->layout.layers : 1;
+    if (layer >= layers) layer = layers - 1;
+    if (lv >= (t->layout.levels ? t->layout.levels : 1)) lv = (t->layout.levels ? t->layout.levels : 1) - 1;
+    bool linear = nvn_texture_flags_pitch(t->flags);
+    const uint8_t *px; uint32_t w, h; uint64_t row;
+    if (linear) {
+        if (lv) { snprintf(why, 96, "level %u of a pitch texture", lv); return false; }
+        w = t->layout.width; h = t->layout.height ? t->layout.height : 1; row = t->stride;
+        uint64_t base = t->addr + (uint64_t)layer * row * h;
+        if (!row || base < GUEST_LO || base + row * h > GUEST_HI) { snprintf(why, 96, "texel storage %llx is outside the game's memory", (unsigned long long)base); return false; }
+        px = (const uint8_t *)(uintptr_t)base;
+    } else {
+        int slot = -1, freeslot = -1;
+        for (int i = 0; i < 24; i++) {
+            if (tw_cache[i].px && tw_cache[i].addr == t->addr && tw_cache[i].layer == layer && tw_cache[i].lv == lv) { slot = i; break; }
+            if (!tw_cache[i].px && freeslot < 0) freeslot = i;
+        }
+        if (slot < 0) {
+            LevelLayout l = tegra_level(&t->layout, lv);
+            uint64_t base = t->addr + (uint64_t)layer * tegra_layer_size(&t->layout) + l.offset, bytes = (uint64_t)l.wb * l.hb * bpt;
+            if (base < GUEST_LO || base + bytes > GUEST_HI || !bytes || bytes > (64u << 20)) { snprintf(why, 96, "texel storage %llx is outside the game's memory", (unsigned long long)base); return false; }
+            if (freeslot < 0) { tw_cache_drop(); freeslot = 0; }
+            uint8_t *m = malloc(bytes);
+            if (!m) { snprintf(why, 96, "out of memory"); return false; }
+            tegra_deswizzle((const uint8_t *)(uintptr_t)base, m, l.wb, l.hb, 1, bpt, l.block_height_log2, l.block_depth_log2);
+            tw_cache[freeslot] = (__typeof__(tw_cache[0])){.addr = t->addr, .layer = layer, .lv = lv, .w = l.w, .h = l.h, .bpb = bpt, .px = m};
+            slot = freeslot;
+        }
+        px = tw_cache[slot].px; w = tw_cache[slot].w; h = tw_cache[slot].h; row = (uint64_t)w * bpt;
+    }
+    // bilinear, clamped to the edge (as the shader's textureLod with a linear sampler; on a level sea nearest gives the same)
+    float fx = u * (float)w - 0.5f, fy = v * (float)h - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    for (int k = 0; k < 4; k++) {
+        int xx = x0 + (k & 1), yy = y0 + (k >> 1);
+        xx = xx < 0 ? 0 : xx >= (int)w ? (int)w - 1 : xx; yy = yy < 0 ? 0 : yy >= (int)h ? (int)h - 1 : yy;
+        float wt = ((k & 1) ? ax : 1 - ax) * ((k >> 1) ? ay : 1 - ay);
+        const uint8_t *q = px + (uint64_t)yy * row + (uint64_t)xx * bpt;
+        for (int c = 0; c < ch; c++) {
+            float val;
+            if (kind == 3) memcpy(&val, q + 4 * c, 4);
+            else { uint16_t r16; memcpy(&r16, q + 2 * c, 2); val = kind == 1 ? (float)r16 / 65535.0f : tw_half(r16); }
+            out[c] += wt * val;
+        }
+    }
+    return true;
+}
+void tides_waterh_query(double x, double z, TidesWaterH *o) {
+    memset(o, 0, sizeof *o);
+    pthread_mutex_lock(&tw_lock);
+    static uint64_t cache_frame;
+    if (!tw_have || tw_done.frame + 120 < renderer_present_count()) { pthread_mutex_unlock(&tw_lock); return; }  // (none, or 2 s old)
+    if (cache_frame != tw_done.frame) { tw_cache_drop(); cache_frame = tw_done.frame; }
+    o->ready = true; o->frame = tw_done.frame; o->tiles = tw_done.n;
+    const TwDraw *best = NULL; float bl[2] = {0, 0};
+    for (int i = 0; i < tw_done.n; i++) {
+        const TwDraw *d = &tw_done.d[i];
+        float size = d->c7[TW25][0];
+        if (!isfinite(size) || fabsf(size) < 1e-3f) continue;
+        float lx = ((float)x - d->c7[TW25][2]) / size, lz = ((float)z - d->c7[TW25][3]) / size;
+        if (!(lx >= 0 && lx <= 1 && lz >= 0 && lz <= 1)) continue;
+        if (!best || fabsf(size) < fabsf(best->c7[TW25][0])) { best = d; bl[0] = lx; bl[1] = lz; }
+    }
+    if (best) {
+        const TwDraw *d = best;
+        float t[4], tp[4] = {0}, lx = bl[0], lz = bl[1];
+        o->covered = true; o->tile_size = d->c7[TW25][0]; o->tile_x = d->c7[TW25][2]; o->tile_z = d->c7[TW25][3];
+        o->layer = (int)lrintf(d->c7[TW27][0]);
+        float m = fmaxf(fabsf(lx - 0.5f), fabsf(lz - 0.5f)) * d->c7[TW28][2] + d->c7[TW28][3];
+        m = m < 0 ? 0 : m > 1 ? 1 : m;
+        o->morph = m;
+        if (tw_fetch(&d->t[1], (uint32_t)(o->layer < 0 ? 0 : o->layer), 0, lx * d->c7[TW29][0] + d->c7[TW29][2], lz * d->c7[TW29][1] + d->c7[TW29][3], t, o->why)) {
+            bool pok = true;
+            if (m > 0) {
+                float px = lx * d->c7[TW26][0] + d->c7[TW26][2], pz = lz * d->c7[TW26][1] + d->c7[TW26][3];
+                int pl = (int)lrintf(d->c8[TW27][0]);
+                pok = tw_fetch(&d->t[1], (uint32_t)(pl < 0 ? 0 : pl), 0, px * d->c8[TW29][0] + d->c8[TW29][2], pz * d->c8[TW29][1] + d->c8[TW29][3], tp, o->why);
+            } else memcpy(tp, t, sizeof tp);
+            if (pok) {
+                o->tex_ok = true;
+                o->fine_y = (double)t[0] * d->hs; o->parent_y = (double)tp[0] * d->hs;
+                o->still_y = ((double)t[0] + ((double)tp[0] - (double)t[0]) * m) * d->hs;
+                for (int c = 0; c < 4; c++) o->raw[c] = t[c];
+            }
+        }
+        if (fabsf(d->c7[TW5][0]) > 1e-3f) {   // (the ground, by the fine tile's own reading; no morph: for has_water only)
+            char why2[96] = "";
+            float g[4], gu = ((float)x - d->c7[TW5][2]) / d->c7[TW5][0] * d->c7[TW9][0] + d->c7[TW9][2],
+                        gv = ((float)z - d->c7[TW5][3]) / d->c7[TW5][0] * d->c7[TW9][1] + d->c7[TW9][3];
+            int gl = (int)lrintf(d->c7[TW7][0]), lod = (int)lrintf(d->c7[TW7][1] + 1.0f);
+            if (tw_fetch(&d->t[0], (uint32_t)(gl < 0 ? 0 : gl), (uint32_t)(lod < 0 ? 0 : lod), gu, gv, g, why2)) {
+                o->ground_ok = true; o->ground_y = (double)g[0] * d->hs; o->depth = o->still_y - o->ground_y;
+            } else if (!o->why[0]) snprintf(o->why, sizeof o->why, "ground: %.80s", why2);
+        }
+    }
+    pthread_mutex_unlock(&tw_lock);
+}
+int tides_waterh_dump(int index, char *buf, size_t size) {
+    pthread_mutex_lock(&tw_lock);
+    int n = tw_have ? tw_done.n : 0;
+    buf[0] = 0;
+    if (index >= 0 && index < n) {
+        const TwDraw *d = &tw_done.d[index];
+        size_t at = (size_t)snprintf(buf, size, "frame %llu hs %.6g cb9 %.6g %.6g %.6g %.6g cb10 %.6g %.6g %.6g %.6g", (unsigned long long)tw_done.frame,
+                                     d->hs, d->c9[0], d->c9[1], d->c9[2], d->c9[3], d->c10[0], d->c10[1], d->c10[2], d->c10[3]);
+        for (int k = 0; k < 2 && at + 200 < size; k++)
+            for (int i = 0; i < 8 && at + 200 < size; i++) {
+                const float *c = k ? d->c8[i] : d->c7[i];
+                at += (size_t)snprintf(buf + at, size - at, "; cb%d[%d] %.9g %.9g %.9g %.9g", 7 + k, tw_rows[i], c[0], c[1], c[2], c[3]);
+            }
+        for (int k = 0; k < 2 && at + 240 < size; k++) {
+            const TwTex *t = &d->t[k];
+            at += (size_t)snprintf(buf + at, size - at, "; t%d have %d format %#x %ux%u layers %u levels %u flags %#x target %u stride %llu addr %llx gpu_owned %d bpb %d",
+                                   k, t->have, t->format, t->layout.width, t->layout.height, t->layout.layers, t->layout.levels, t->flags, t->target,
+                                   (unsigned long long)t->stride, (unsigned long long)t->addr, t->gpu_owned, t->layout.fmt ? t->layout.fmt->bpb : 0);
+        }
+    }
+    pthread_mutex_unlock(&tw_lock);
+    return n;
+}
+
 // (vk_shadow_direct, textures.c) the cascades the game last made its half-size shadow copy from in this frame: its pass
 // draws into the copy and samples them, a depth 2D array of 3 layers twice the copy's size. The copy's readers compare
 // against them instead, at the same normalized coordinates and layers. Matched by storage address: the render target
@@ -5326,6 +5531,48 @@ static void ts_rot_part(const float A[3][3], float e, float O[3][3]) {
 }
 static float ts_facing[3][3];  // his body's own axes (its Waist matrix's rotation), kept for the palettes drawn without it
 static bool ts_have_facing;
+// ---- (Tides, ACCEPTANCE_GATES G02) `boat bones`: the palettes drawn on Link in a frame, as the vertex shaders got them.
+// Kept only while a capture window is open (tides_bones_want): each palette once a frame (by its place in the game's
+// memory), the frame handed over whole when the next one begins.
+static TidesBones tb_build, tb_done;
+static bool tb_have;
+static pthread_mutex_t tb_lock = PTHREAD_MUTEX_INITIALIZER;
+static const ShaderInfo *tb_si;   // the vertex stage whose constants are being bound (set by the caller)
+static bool ts_on_link(const float *g, const float link[3]);
+// m: the palette as bound (moved or not); bound: its bytes; moved: 0 the game's own, 1 the seat's, 2 the swim's
+static void tides_bones_note(uint64_t addr, uint64_t bound, const float *m, int moved) {
+    float link[3];
+    if (!tides_bones_want(link)) return;
+    if (!moved && !ts_on_link(m, link)) return;
+    uint64_t f = renderer_present_count();
+    pthread_mutex_lock(&tb_lock);
+    if (tb_build.frame != f) {
+        if (tb_build.npal) { memcpy(&tb_done, &tb_build, offsetof(TidesBones, pal) + (size_t)tb_build.npal * sizeof(TidesBonePal)); tb_have = true; }
+        tb_build.frame = f; tb_build.npal = 0; tb_build.dropped = 0;
+        memcpy(tb_build.link, link, sizeof link);
+        tb_build.seated = tides_seat(&tb_build.seat) ? 1 : 0;
+    }
+    int i = 0;
+    while (i < tb_build.npal && tb_build.pal[i].addr != addr) i++;
+    if (i == tb_build.npal) {
+        if (i >= TIDES_BONES_PAL) tb_build.dropped++;
+        else {
+            TidesBonePal *p = &tb_build.pal[tb_build.npal++];
+            uint32_t n = (uint32_t)(bound / 48);
+            p->addr = addr; p->n = n; p->moved = moved;
+            p->vs = tb_si && tb_si->msl ? text_hash(tb_si->msl) : 0;
+            memcpy(p->m, m, (size_t)(n < TIDES_BONES_MTX ? n : TIDES_BONES_MTX) * 48);
+        }
+    }
+    pthread_mutex_unlock(&tb_lock);
+}
+bool tides_bones_latest(TidesBones *out) {
+    pthread_mutex_lock(&tb_lock);
+    bool ok = tb_have && tb_done.frame + 120 >= renderer_present_count();   // (none, or 2 s old)
+    if (ok) memcpy(out, &tb_done, offsetof(TidesBones, pal) + (size_t)tb_done.npal * sizeof(TidesBonePal));
+    pthread_mutex_unlock(&tb_lock);
+    return ok;
+}
 // (Tides, BOAT_FEEL_SPEC 6) Link swimming in the sea, lifted and tilted with the swell our shaders draw at his place:
 // every palette on him moves by the same G (his root's place as the pivot; the swell's normal for his up)
 static bool tides_swim_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDescriptorBufferInfo *out) {
@@ -5338,7 +5585,8 @@ static bool tides_swim_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     static struct { uint64_t addr, size, gen, serial, seq; VkDescriptorBufferInfo d; } memo[8];
     __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
     uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), seq = vk_pending_seq();
-    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq) { *out = m->d; return true; }
+    float tb_l[3];   // (while `boat bones` captures, every bind is worked out anew, so each frame's capture is whole)
+    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq && !tides_bones_want(tb_l)) { *out = m->d; return true; }
     // the tilt: world up turned onto the swell's normal (-sx, 1, -sz), about the axis up x normal, through his root; then lifted
     float nrm[3] = {-w.sx, 1.0f, -w.sz}, nl = sqrtf(nrm[0] * nrm[0] + 1.0f + nrm[2] * nrm[2]);
     for (int i = 0; i < 3; i++) nrm[i] /= nl;
@@ -5354,6 +5602,7 @@ static bool tides_swim_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     const float (*S)[3][4] = (const float (*)[3][4])g;
     float (*D)[3][4] = (float (*)[3][4])buf;
     for (int i = 0; i < n; i++) ts_mul(G, S[i], D[i]);
+    tides_bones_note(addr, (uint64_t)n * 48, buf, 2);
     *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
     m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
     *out = m->d;
@@ -5396,7 +5645,8 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
     static struct { uint64_t addr, size, gen, serial, seq; VkDescriptorBufferInfo d; } memo[8];
     __typeof__(memo[0]) *m = &memo[(addr >> 8) & 7];
     uint64_t gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), seq = vk_pending_seq();
-    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq) { *out = m->d; return true; }
+    float tb_l[3];   // (while `boat bones` captures, every bind is worked out anew, so each frame's capture is whole)
+    if (m->addr == addr && m->size == size && m->gen == gen && m->serial == uub_serial && m->seq == seq && !tides_bones_want(tb_l)) { *out = m->d; return true; }
     bool body = bound == TS_BODY * 48;
     const float (*S)[3][4] = (const float (*)[3][4])g;
     if (body) {
@@ -5461,6 +5711,7 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
         }
         atomic_fetch_add_explicit(&ts_cnt[0], ne, memory_order_relaxed); atomic_fetch_add_explicit(&ts_cnt[1], nm, memory_order_relaxed);
         atomic_fetch_add_explicit(&ts_cnt[2], nu, memory_order_relaxed); atomic_fetch_add_explicit(&ts_cnt[3], 1, memory_order_relaxed);
+        tides_bones_note(addr, (uint64_t)n * 48, buf, 1);
         *m = (__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
         m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
         *out = m->d;
@@ -5511,6 +5762,7 @@ static bool tides_seat_patch(uint64_t addr, uint64_t bound, uint64_t size, VkDes
         for (int i = 0; i < 3; i++) ts_b_link[i] = s.link[i];
         ts_b_n = TS_BODY; ts_b_frame = renderer_present_count();
     }
+    tides_bones_note(addr, (uint64_t)n * 48, buf, 1);
     *m =(__typeof__(*m)){.addr = addr, .size = size, .gen = gen, .serial = uub_serial, .seq = seq};
     m->d = ubo_span(vk_transient_copy(buf, nb, 256), nb);
     *out = m->d;
@@ -6048,7 +6300,13 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if (stage == 0 && drw.up_fix.sx > 0 && up_patch(r.addr, size, &direct)) return direct;  // (drw.up_fix: texel grid)
     if (stage == 1 && drw.up_fix.sx > 0 && up_patch_frag(r.addr, size, &direct)) return direct;  // (drw.up_fix: texel step)
     if (stage == 0 && k == 3 && hud_patch(r.addr, size, &direct)) return direct;  // (a 16:9 HUD layer: see hud_patch)
-    if (stage == 0 && k == 6 && tides_seat_patch(r.addr, r.size, size, &direct)) return direct;  // (Tides: Link seated)
+    if (stage == 0 && k == 6) {
+        tb_si = si;
+        if (tides_seat_patch(r.addr, r.size, size, &direct)) return direct;  // (Tides: Link seated)
+        float tb_link[3];   // (`boat bones`: his palettes as the game made them, while a capture window is open)
+        if (r.size >= 48 && size >= 48 && tides_bones_want(tb_link))
+            tides_bones_note(r.addr, r.size < size ? r.size : size, (const float *)(uintptr_t)r.addr, 0);
+    }
     if (ubo_direct(r.addr, size, &direct)) return direct;  // (an integrated GPU reads the game's memory itself)
     // snapshot: later CPU writes must not leak in. Shared by the draws of one submission binding the same range:
     // within a command list nothing writes guest memory (no inline UpdateUniformBuffer: that writes through below
@@ -10556,6 +10814,7 @@ have_pipe:
             memcpy(&c, (const void *)(uintptr_t)(cr.addr + 0x250), sizeof c);
             if (isfinite(c)) tides_note_clock(c);
         }
+        if (tides_waterh_want()) tides_waterh_draw(pr);   // (`waterh`: this tile's constants and height textures)
     }
     {   // (Tides boat, debugging) `boat pick`
         float bp[3];

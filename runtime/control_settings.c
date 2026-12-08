@@ -4,6 +4,7 @@
 #include "settings.h"
 #include "language.h"
 #include "nvn/output_scale.h"
+#include "tides_boat.h"
 
 #include <errno.h>
 #include <math.h>
@@ -127,12 +128,17 @@ static void cmd_get(int argc, char **argv, ControlReply *r) {
     if (argc > 2) { control_fail(r, "Usage: get [key]"); return; }
     if (argc == 2) {
         if (!strcmp(argv[1], "window_size")) { window_size_reply(r); return; }
+        { double tv; if (tides_setting(argv[1], NULL, &tv)) { control_field_num(r, argv[1], tv); return; } }  // (Tides G08)
         const Setting *s = find(argv[1]);
         if (!s) control_fail(r, "Unknown setting: %s", argv[1]);
         else emit(s, r);
     } else {
         for (size_t i = 0; i < sizeof settings / sizeof *settings; i++) emit(&settings[i], r);
         window_size_reply(r);
+        {   double tv;  // (Tides G08)
+            if (tides_setting("haze_density", NULL, &tv)) control_field_num(r, "haze_density", tv);
+            if (tides_setting("cutoff_m", NULL, &tv)) control_field_num(r, "cutoff_m", tv);
+        }
     }
 }
 static void cmd_set(int argc, char **argv, ControlReply *r) {
@@ -158,6 +164,13 @@ static void cmd_set(int argc, char **argv, ControlReply *r) {
         menu_request_window_apply();
         window_size_reply(r);
         control_field_str(r, "applied", "live");
+        return;
+    }
+    if (!strcmp(argv[1], "haze_density") || !strcmp(argv[1], "cutoff_m")) {  // (Tides G08: kept and reported; no effect yet)
+        double tv;
+        if (!tides_setting(argv[1], argv[2], &tv)) { control_fail(r, "%s must be a number from 0 up (0: none)", argv[1]); return; }
+        control_field_num(r, argv[1], tv);
+        control_field_str(r, "applied", "kept: nothing draws a haze or a cutoff yet");
         return;
     }
     if (!strcmp(argv[1], "hdr_preset")) {  // (0 Off, 1..3 a saved slot: apply the whole look)

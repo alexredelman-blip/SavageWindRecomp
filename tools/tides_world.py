@@ -244,6 +244,15 @@ PATCHES = {
     0x7001540c04: movz(0x1388, 8000), 0x7001540c30: addi(0xfa0, 6000), 0x7001540c4c: addr(-OX), 0x7001540c5c: addr(-OZ),
     0x700153cd4c: movz(0x1388, 8000), 0x700153cd70: addi(0xfa0, 6000), 0x700153cd80: addr(-OX), 0x700153cd8c: addr(-OZ),
     0x7001542dfc: movz(0x1388, 8000), 0x7001542e30: addi(0xfa0, 6000), 0x7001542e2c: addr(-OX), 0x7001542e40: addr(-OZ),
+    # the placement centre (the place the map units are loaded round) is kept inside the world: two places
+    0x700153e494: flit(0x70016a14f4, -4999.0, -7999.0), 0x700153e4a8: flit(0x70016a188c, 4999.0, 7999.0),
+    0x700153e4c4: flit(0x70016a1750, -3999.0, -5999.0), 0x700153e4d8: flit(0x70016a12c8, 3999.0, 5999.0),
+    0x700153f5c0: flit(0x70016a14f4, -4999.0, -7999.0), 0x700153f5e4: flit(0x70016a188c, 4999.0, 7999.0),
+    0x700153f5c8: flit(0x70016a1750, -3999.0, -5999.0), 0x700153f5d4: flit(0x70016a12c8, 3999.0, 5999.0),
+    # a position's section and its place inside it: rounded down (the game's rounding to zero is the same inside
+    # the old grid and wrong west and north of it)
+    0x700153e42c: raw(0x1e380068, '{ c->x[8] = (uint32_t)(int32_t)__builtin_floorf(rt_vf32(c, 3)); }'),     # fcvtzs w8, s3
+    0x700153e434: raw(0x1e380049, '{ c->x[9] = (uint32_t)(int32_t)__builtin_floorf(rt_vf32(c, 2)); }'),     # fcvtzs w9, s2
     # ---- the per-section lists beside the map units (rails and their junctions): 192 lists, the same index
     0x70010a1b4c: movz(0x50, W * H),
     0x70010a1dec: cmp(0x50, W * H), 0x70010a24b8: cmp(0x50, W * H), 0x70010a2628: cmp(0x50, W * H),
@@ -266,6 +275,8 @@ PATCHES = {
     0x7000c44090: flit(LIT_P5000, 5000.0, 8000.0), 0x7000c440a0: movf(4000.0, 6000.0),
     # ---- area statistics: the query's "inside the world" test, the 2 x 2 window of quarters, the quarter's name
     0x700117a530: flit(LIT_P5000, 5000.0, 8000.0), 0x700117a540: movf(4000.0, 6000.0),
+    0x700117a880: flit(LIT_P5000, 5000.0, 8000.0), 0x700117a890: movf(4000.0, 6000.0),
+    0x700117abdc: flit(LIT_P5000, 5000.0, 8000.0), 0x700117abec: movf(4000.0, 6000.0),
     0x7001366a5c: flit(LIT_P5000, 5000.0, 8000.0), 0x7001366a7c: movf(4000.0, 6000.0),
     0x7001179560: fmovi(10.0, 16.0), 0x700117956c: movz(0x12, 2 * W - 2),
     0x7001179594: fmovi(8.0, 12.0), 0x700117959c: cmp(0x12, 2 * W - 2),
@@ -292,9 +303,10 @@ PATCHES = {
     0x7000b15e84: movz(0x27, H * 5 - 1), 0x7000b15e90: movf(4000.0, 6000.0), 0x7000b15ea8: cmp(0x27, H * 5 - 1),
     0x7000b16020: cmp(0x27, H * 5 - 1), 0x7000b16030: cmp(0x31, W * 5 - 1),
     0x7000b1634c: flit(LIT_M5000, -5000.0, -8000.0), 0x7000b1638c: movf(-4000.0, -6000.0),
-    # ---- grass and the like: cells are made inside the world only
-    0x70013bb050: movf(-4000.0, -6000.0), 0x70013bb054: movf(4000.0, 6000.0),
+    # ---- grass (two long functions): cells are made inside the world only. Each keeps the x edges in registers from
+    # one load and makes the z edges anew after every call
     0x70013bb0b4: flit(LIT_M5000, -5000.0, -8000.0), 0x70013bb0bc: flit(LIT_P5000, 5000.0, 8000.0),
+    0x70013a8d48: flit(LIT_M5000, -5000.0, -8000.0), 0x70013a8d54: flit(LIT_P5000, 5000.0, 8000.0),
     # ---- FarModelCullMgr: its tables (which far models are hidden from each 62.5 m cell) cover the old grid only, as
     # the vanilla land lies: past the old grid nothing is culled (SAVAGEWIND_TIDES_FAR_CULL=0: nowhere)
     0x7001225db0: raw(0x37100008 | ((0x7001225e04 - 0x7001225db0) // 4) << 5,
@@ -310,6 +322,14 @@ PATCHES = {
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),
 }
+
+for _a in (0x70013bb050, 0x70013bb42c, 0x70013bb9dc, 0x70013bbbd4, 0x70013bbcbc, 0x70013bc048, 0x70013bdd64, 0x70013be200,
+           0x70013be654, 0x70013be824, 0x70013be9b0, 0x70013a8d78, 0x70013aa050, 0x70013aaa5c):
+    PATCHES[_a] = movf(-4000.0, -6000.0)
+for _a in (0x70013bb054, 0x70013bb414, 0x70013bb9e0, 0x70013bbbd8, 0x70013bbcc4, 0x70013bc04c, 0x70013bdd6c, 0x70013be208,
+           0x70013be65c, 0x70013be82c, 0x70013be9c4, 0x70013a8d7c, 0x70013aa058, 0x70013aaa64):
+    PATCHES[_a] = movf(4000.0, 6000.0)
+
 
 def table(version_ok=True):
     """address -> patch, for the 1.9.0 main module."""

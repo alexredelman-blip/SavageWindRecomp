@@ -269,6 +269,47 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     memcpy(dcopy, dmeta, dsz);
     if (romfs_image_pread(R->img, hcopy, hsz, hoff) != (ssize_t)hsz || romfs_image_pread(R->img, head, 0x50, 0) != 0x50)
         return;
+    // (Tides: world growth) directories the game's RomFS lacks (a new map section's folder): added to a grown copy of
+    // the directory table, parents first, each linked into its parent's children and the directory hash table
+    uint64_t dhoff = h[1], dhsz = h[2], dnew = dsz;
+    uint8_t *dhcopy = NULL;
+    for (int i = 0; i < n; i++) {
+        char path[1024];
+        strlcpy(path, nf[i].rel, sizeof path);
+        for (char *sl = strchr(path, '/'); sl; sl = strchr(sl + 1, '/')) {
+            *sl = 0;
+            if (dir_lookup(dcopy, dnew, path) < 0) {
+                char *ps = strrchr(path, '/');
+                const char *dname = ps ? ps + 1 : path;
+                int64_t parent = 0;
+                if (ps) { *ps = 0; parent = dir_lookup(dcopy, dnew, path); *ps = '/'; }
+                if (!dhcopy && dhsz >= 4) {
+                    dhcopy = malloc(dhsz);
+                    if (romfs_image_pread(R->img, dhcopy, dhsz, dhoff) != (ssize_t)dhsz) { free(dhcopy); dhcopy = NULL; }
+                }
+                if (parent >= 0 && dhcopy) {
+                    uint32_t len = (uint32_t)strlen(dname), entry = (uint32_t)dnew, p32 = (uint32_t)parent, none = 0xFFFFFFFFu, sib, prev;
+                    uint64_t esz = 0x18 + ((len + 3) & ~3u);
+                    dcopy = realloc(dcopy, dnew + esz);
+                    memset(dcopy + dnew, 0, esz);
+                    memcpy(&sib, dcopy + parent + 8, 4);  // the parent's first child becomes our sibling
+                    uint32_t bucket = romfs_hash(p32, dname, len) % (uint32_t)(dhsz / 4);
+                    memcpy(&prev, dhcopy + 4 * bucket, 4);
+                    memcpy(dcopy + dnew, &p32, 4);
+                    memcpy(dcopy + dnew + 4, &sib, 4);
+                    memcpy(dcopy + dnew + 8, &none, 4);
+                    memcpy(dcopy + dnew + 0xC, &none, 4);
+                    memcpy(dcopy + dnew + 0x10, &prev, 4);
+                    memcpy(dcopy + dnew + 0x14, &len, 4);
+                    memcpy(dcopy + dnew + 0x18, dname, len);
+                    memcpy(dcopy + parent + 8, &entry, 4);
+                    memcpy(dhcopy + 4 * bucket, &entry, 4);
+                    dnew += esz;
+                }
+            }
+            *sl = '/';
+        }
+    }
     // the file-meta table to extend: the override-patched copy if there is one
     const uint8_t *base_meta = R->ov_meta;
     uint8_t *tmp = NULL;
@@ -285,7 +326,8 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     free(tmp);
     if (!R->ov_end) R->ov_end = (romfs_image_size(R->img) + 0xF) & ~0xFull;
     uint64_t meta_at = R->ov_end;  // the new table first, then the new files' data
-    uint64_t data_at = (meta_at + nsz + 0xF) & ~0xFull;
+    uint64_t dir_at = (meta_at + nsz + 0xF) & ~0xFull;  // (the grown directory table, when there is one)
+    uint64_t data_at = dnew > dsz ? (dir_at + dnew + 0xF) & ~0xFull : dir_at;
     uint32_t nb = (uint32_t)(hsz / 4);
     uint64_t o = fsz;
     int added = 0;
@@ -295,7 +337,7 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
         char *slash = strrchr(dirp, '/');
         const char *name = slash ? slash + 1 : nf[i].rel;
         if (slash) *slash = 0; else dirp[0] = 0;
-        int64_t dir = dir_lookup(dcopy, dsz, dirp);
+        int64_t dir = dir_lookup(dcopy, dnew, dirp);
         if (dir < 0) { LOG("[fs] overlay file %s: directory not in the game's RomFS, skipped\n", nf[i].rel); continue; }
         uint32_t nl = (uint32_t)strlen(name), d32 = (uint32_t)dir, entry = (uint32_t)o, child;
         memcpy(&child, dcopy + dir + 0xC, 4);  // dir's first file -> becomes our sibling
@@ -320,15 +362,26 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     }
     // the new table goes before the new data (keep the overlay list sorted by start)
     if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
-    memmove(R->ov + (R->ov_n - added) + 1, R->ov + (R->ov_n - added), sizeof *R->ov * added);
+    int tables = dnew > dsz ? 2 : 1;
+    while (R->ov_n + tables > R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+    memmove(R->ov + (R->ov_n - added) + tables, R->ov + (R->ov_n - added), sizeof *R->ov * added);
     R->ov[R->ov_n - added] = (Overlay){meta_at, nsz, NULL, -1, meta};
-    R->ov_n++;
+    if (tables == 2) R->ov[R->ov_n - added + 1] = (Overlay){dir_at, dnew, NULL, -1, dcopy};
+    R->ov_n += tables;
     R->ov_end = data_at;
     uint64_t fmeta_off = meta_at, fmeta_size = o;
     memcpy(head + 7 * 8, &fmeta_off, 8);
     memcpy(head + 8 * 8, &fmeta_size, 8);
+    if (dnew > dsz) {  // (the directory table moved: the header points at the grown copy)
+        memcpy(head + 3 * 8, &dir_at, 8);
+        memcpy(head + 4 * 8, &dnew, 8);
+        R->patches[R->npatches++] = (Patch){dhoff, dhsz, dhcopy};
+        LOG("[fs] overlay: new directories, the directory table grown by %llu bytes\n", (unsigned long long)(dnew - dsz));
+    } else {
+        free(dhcopy);
+        R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
+    }
     R->patches[R->npatches++] = (Patch){0, 0x50, head};
-    R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
     R->patches[R->npatches++] = (Patch){hoff, hsz, hcopy};
     LOG("[fs] overlay: %d new romfs files\n", added);
     free(nf);

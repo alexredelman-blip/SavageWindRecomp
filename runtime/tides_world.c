@@ -71,16 +71,24 @@ uint32_t rt_tides_world_row_char(uint64_t text) {
 
 // ---- does a section have a map unit: the game's own 80 as the game says; a new one when the stage is MainField and a
 // mod holds its Static or Dynamic unit file (the game's own copy of them is the add-on content's, or the base's)
-#define MAINFIELD_STAGE_VTABLE 0x7001cc80a8ull  // (1.9.0: the MainField stage's map unit interface)
+#define MAINFIELD_STAGE_VTABLE 0x7001cc80a8ull  // (1.9.0: the MainField stage's map unit interface; its field name at +0x1a8)
+#define GRID_STAGE_VTABLE 0x7001d32be8ull       // (1.9.0: the other grid stage interface, the one the map unit manager gets
+                                                //  for MainField in play, measured 8 Dec; its field name at +0x70)
 static int8_t s_unit_known[TW_W][TW_H];         // 0: not asked yet, 1: there, 2: not there
 
 uint32_t rt_tides_world_unit_exists(uint64_t stage, int32_t column, int32_t row, uint32_t named) {
     if (!(named & 1)) return 0;
     if (column >= 0 && column < 10 && row >= 0 && row < 8) return 1;
     int i = column + TW_OX, j = row + TW_OZ;
-    if (i < 0 || i >= TW_W || j < 0 || j >= TW_H || LD64(stage) != MAINFIELD_STAGE_VTABLE) return 0;
-    const char *field = (const char *)(uintptr_t)LD64(stage + 0x1a8);
-    if (!field || strcmp(field, "MainField")) return 0;
+    static int said;
+    if (i < 0 || i >= TW_W || j < 0 || j >= TW_H) return 0;
+    uint64_t vt = LD64(stage);
+    const char *field = vt == MAINFIELD_STAGE_VTABLE ? (const char *)(uintptr_t)LD64(stage + 0x1a8)
+                      : vt == GRID_STAGE_VTABLE ? (const char *)(uintptr_t)LD64(stage + 0x70) : NULL;
+    if (!field || strcmp(field, "MainField")) {
+        if (!said++) LOG("[tides world] new sections: none on this stage (interface %llx, field %s)\n", (unsigned long long)LD64(stage), field ? field : "?");
+        return 0;
+    }
     if (!s_unit_known[i][j]) {
         static const char *const subs[] = {"aoc/0010/", ""}, *const kinds[] = {"Static", "Dynamic"};
         char rel[96], host[1024];
@@ -91,8 +99,32 @@ uint32_t rt_tides_world_unit_exists(uint64_t stage, int32_t column, int32_t row,
                 there = mods_find_file(subs[a], rel, host, sizeof host, NULL, 0);
             }
         s_unit_known[i][j] = there ? 1 : 2;
+        if (there) LOG("[tides world] new section %c-%d has a unit (%s)\n", k_letters[i], row + 1, host);
     }
     return s_unit_known[i][j] == 1;
+}
+
+// ---- "is the ground at this place ready": 1 when a new section's unit has nothing to load there (no unit, or the mod
+// has no static compound file for that quarter); 0: the game's own test
+static int8_t s_compound_known[TW_W][TW_H][4];  // 0: not asked yet, 1: there, 2: not there
+
+int rt_tides_world_ground_ready(uint64_t unit, uint64_t pos) {
+    int col = (int8_t)LD8(unit + 0x350), row = (int8_t)LD8(unit + 0x351);
+    if (col >= 0 && col < 10 && row >= 0 && row < 8) return 0;
+    int i = col + TW_OX, j = row + TW_OZ;
+    if (i < 0 || i >= TW_W || j < 0 || j >= TW_H) return 0;  // (not a grid unit)
+    const char *name = (const char *)(uintptr_t)LD64(unit + 0x10);
+    if (!name || !*name) return 1;
+    float x, z;
+    memcpy(&x, (const void *)(uintptr_t)pos, 4);
+    memcpy(&z, (const void *)(uintptr_t)(pos + 8), 4);
+    int q = (x - (col * 1000.0f - 5000.0f) > 500.0f ? 1 : 0) | (z - (row * 1000.0f - 4000.0f) > 500.0f ? 2 : 0);
+    if (!s_compound_known[i][j][q]) {
+        char rel[96], host[1024];
+        snprintf(rel, sizeof rel, "Physics/StaticCompound/MainField/%c-%d-%d.shksc", k_letters[i], row + 1, q);
+        s_compound_known[i][j][q] = mods_find_file("", rel, host, sizeof host, NULL, 0) ? 1 : 2;
+    }
+    return s_compound_known[i][j][q] == 2;
 }
 
 // ---- the map units' distance pass (PlacementMapMgr): every grid unit gets its distance in sections from the centre
@@ -193,6 +225,14 @@ int rt_tides_world_far_cull(uint64_t pos) {
     return x >= -5000.0f && x < 5000.0f && z >= -4000.0f && z < 4000.0f;
 }
 
+// ---- is the position (three floats) inside the old 10 x 8 km grid
+int rt_tides_world_old_grid(uint64_t pos) {
+    float x, z;
+    memcpy(&x, (const void *)(uintptr_t)pos, 4);
+    memcpy(&z, (const void *)(uintptr_t)(pos + 8), 4);
+    return x >= -5000.0f && x < 5000.0f && z >= -4000.0f && z < 4000.0f;
+}
+
 // ---- Hero's Path: is this point recorded (inside the old grid only: the track's packing holds no more)
 int rt_tides_world_track(float x, float z) { return x > -5000.0f && x < 5000.0f && z > -4000.0f && z < 4000.0f; }
 
@@ -209,6 +249,7 @@ void tides_world_step(uint64_t world) {
 RT_ON_RESET(tides_world_reset) {
     s_map_mgr = 0;
     memset(s_unit_known, 0, sizeof s_unit_known);
+    memset(s_compound_known, 0, sizeof s_compound_known);
     memset(s_beco, 0, sizeof s_beco);
     memset(s_worlds, 0, sizeof s_worlds);
 }

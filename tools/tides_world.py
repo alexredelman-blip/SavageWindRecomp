@@ -212,6 +212,10 @@ PATCHES = {
     # a new section has a unit only when the mod has its files (the game's own 80 always have theirs)
     0x700109e868: raw(0x2a0003f4, '{ extern uint32_t rt_tides_world_unit_exists(uint64_t, int32_t, int32_t, uint32_t); '
                                   'c->x[20] = rt_tides_world_unit_exists(c->x[22], (int32_t)c->x[21], (int32_t)c->x[20], (uint32_t)c->x[0]); }'),  # mov w20, w0
+    # "is the ground at this place ready" (the unit's static compound of that quarter is loaded): a new section without
+    # a unit, or without that quarter's compound file, has nothing to wait for (the world paused there otherwise)
+    0x700109dd08: raw(0xf941cc08, '{ extern int rt_tides_world_ground_ready(uint64_t, uint64_t); if (rt_tides_world_ground_ready(c->x[0], c->x[1])) '
+                                  '{ c->x[0] = 1; return; } c->x[8] = LD64(c->x[0] + 0x398); }'),     # ldr x8, [x0, #0x398]
     # the distance pass (which units are near): the centre's row at entry, the whole grid at the first column's end
     0x700109ff40: raw(0x1a8d0051, '{ extern void rt_tides_world_dist_z(int32_t); c->x[17] = (uint32_t)((c->nzcv >> 30) & 1 ? c->x[2] : c->x[13]); '
                                   'rt_tides_world_dist_z((int32_t)c->x[17]); }'),                 # csel w17, w2, w13, eq
@@ -267,10 +271,10 @@ PATCHES = {
     0x70010a2d74: addlsl3(),
     0x70010a3090: flit(LIT_P5000, 5000.0, 8000.0), 0x70010a30e4: movf(4000.0, 6000.0),
     0x70010a3254: cmp(9, W - 1), 0x70010a325c: cmp(7, H - 1), 0x70010a3280: addlsl3(),
-    # ---- the placement objects' search tree: the world's rectangle (the leaf 30 m -> 32 m keeps its depth)
+    # ---- the placement objects' search tree: the world's rectangle (the leaf 30 m -> 45 m keeps its depth and its cell count: its heap has no room for more)
     0x700153e298: raw(0xa90023f5, '{ ST64(c->sp, c->x[21]); ST64(c->sp + 8, %#xull); }' % (F(-6000.0) << 32 | F(-8000.0))),   # stp x21, x8, [sp]
     0x700153e2ac: raw(0xa90127e8, '{ ST64(c->sp + 0x10, %#xull); ST64(c->sp + 0x18, (c->x[9] & ~0xffffffffull) | %#xull); }'
-                      % (F(6000.0) << 32 | F(8000.0), F(32.0))),                                    # stp x8, x9, [sp, #0x10]
+                      % (F(6000.0) << 32 | F(8000.0), F(45.0))),                                    # stp x8, x9, [sp, #0x10]
     # ---- a save loads where it was made: the "inside the world" test
     0x7000c44090: flit(LIT_P5000, 5000.0, 8000.0), 0x7000c440a0: movf(4000.0, 6000.0),
     # ---- area statistics: the query's "inside the world" test, the 2 x 2 window of quarters, the quarter's name
@@ -318,6 +322,11 @@ PATCHES = {
                                   'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),   # stp x29, x30, [sp, #-0x30]!
     0x7000e746c0: raw(0xa9bd7bfd, '{ extern int rt_tides_world_track(float, float); if (!rt_tides_world_track(rt_vf32(c, 0), rt_vf32(c, 1))) return; '
                                   'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),
+    # ---- TeraTree (the sections' trees outside the units): the tree manager's slots are a fixed 10 x 8 sections of 16
+    # cells; a tree past the old grid has no slot (the game crashed adding one, 8 Dec run r3) and is left out. NOT
+    # DONE: growing that manager (0x700122c8f8.., slots by 0x700122cc68) and the tree lists (0x70013c7580..)
+    0x700122c8f8: raw(0xd10243ff, '{ extern int rt_tides_world_old_grid(uint64_t); if (!rt_tides_world_old_grid(c->x[2])) '
+                                  '{ c->x[0] = 0xffffffffu; return; } c->sp -= 0x90; }'),          # sub sp, sp, #0x90
     # ---- the map screen's pin: a place inside the world
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),

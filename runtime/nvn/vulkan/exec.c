@@ -4817,17 +4817,21 @@ void tides_waterh_query(double x, double z, TidesWaterH *o) {
     if (best) {
         const TwDraw *d = best;
         float t[4], tp[4] = {0}, lx = bl[0], lz = bl[1];
+        // the water's texture has four channels (height, flow, flow, type), the ground's one: told apart by that, should
+        // the two ever be bound the other way round
+        int wi = d->t[0].have && d->t[0].layout.fmt && d->t[0].layout.fmt->bpb >= 8 && !(d->t[1].have && d->t[1].layout.fmt && d->t[1].layout.fmt->bpb >= 8) ? 0 : 1;
+        const TwTex *tw = &d->t[wi], *tg = &d->t[1 - wi];
         o->covered = true; o->tile_size = d->c7[TW25][0]; o->tile_x = d->c7[TW25][2]; o->tile_z = d->c7[TW25][3];
         o->layer = (int)lrintf(d->c7[TW27][0]);
         float m = fmaxf(fabsf(lx - 0.5f), fabsf(lz - 0.5f)) * d->c7[TW28][2] + d->c7[TW28][3];
         m = m < 0 ? 0 : m > 1 ? 1 : m;
         o->morph = m;
-        if (tw_fetch(&d->t[1], (uint32_t)(o->layer < 0 ? 0 : o->layer), 0, lx * d->c7[TW29][0] + d->c7[TW29][2], lz * d->c7[TW29][1] + d->c7[TW29][3], t, o->why)) {
+        if (tw_fetch(tw, (uint32_t)(o->layer < 0 ? 0 : o->layer), 0, lx * d->c7[TW29][0] + d->c7[TW29][2], lz * d->c7[TW29][1] + d->c7[TW29][3], t, o->why)) {
             bool pok = true;
             if (m > 0) {
                 float px = lx * d->c7[TW26][0] + d->c7[TW26][2], pz = lz * d->c7[TW26][1] + d->c7[TW26][3];
                 int pl = (int)lrintf(d->c8[TW27][0]);
-                pok = tw_fetch(&d->t[1], (uint32_t)(pl < 0 ? 0 : pl), 0, px * d->c8[TW29][0] + d->c8[TW29][2], pz * d->c8[TW29][1] + d->c8[TW29][3], tp, o->why);
+                pok = tw_fetch(tw, (uint32_t)(pl < 0 ? 0 : pl), 0, px * d->c8[TW29][0] + d->c8[TW29][2], pz * d->c8[TW29][1] + d->c8[TW29][3], tp, o->why);
             } else memcpy(tp, t, sizeof tp);
             if (pok) {
                 o->tex_ok = true;
@@ -4841,7 +4845,7 @@ void tides_waterh_query(double x, double z, TidesWaterH *o) {
             float g[4], gu = ((float)x - d->c7[TW5][2]) / d->c7[TW5][0] * d->c7[TW9][0] + d->c7[TW9][2],
                         gv = ((float)z - d->c7[TW5][3]) / d->c7[TW5][0] * d->c7[TW9][1] + d->c7[TW9][3];
             int gl = (int)lrintf(d->c7[TW7][0]), lod = (int)lrintf(d->c7[TW7][1] + 1.0f);
-            if (tw_fetch(&d->t[0], (uint32_t)(gl < 0 ? 0 : gl), (uint32_t)(lod < 0 ? 0 : lod), gu, gv, g, why2)) {
+            if (tw_fetch(tg, (uint32_t)(gl < 0 ? 0 : gl), (uint32_t)(lod < 0 ? 0 : lod), gu, gv, g, why2)) {
                 o->ground_ok = true; o->ground_y = (double)g[0] * d->hs; o->depth = o->still_y - o->ground_y;
             } else if (!o->why[0]) snprintf(o->why, sizeof o->why, "ground: %.80s", why2);
         }

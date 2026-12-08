@@ -19,6 +19,7 @@
 #include "game_sites.h"
 #include "blood_moon.h"
 #include "tides_boat.h"
+#include "tides_world.h"
 
 uint64_t renderer_present_count(void);  // presented frames (the backend)
 bool control_camera_view(float view[12]);  // the world camera's view matrix (the backend; false: none)
@@ -522,6 +523,7 @@ void control_game_init(void) {
     control_cells_init();
     control_fly_init();
     tides_boat_control_init();
+    tides_world_control_init();
     control_items_init();
     control_tp_init();
     rupees_control_init();

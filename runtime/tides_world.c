@@ -1,0 +1,283 @@
+// Tides of the Wild: the grown world (MainField 16 x 12 sections of 1 km: x -8000..8000, z -6000..6000, where BotW has
+// 10 x 8: x -5000..5000, z -4000..4000). The C that tools/tides_world.py's patches call. The frame and every name are
+// the mod's contract (its tools/world_frame.py): vanilla sections keep their names, the new columns are X Y Z before
+// A and K L M after J, the new rows -1 and 0 before 1, 9 and 10 after 8.
+//
+// A section's coordinates in the game's own interfaces stay "vanilla origin" (column 0 is A, row index 0 is row 1),
+// signed; an array index counts from the grown frame's corner: (column + 3) * 12 + (row index + 2).
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <math.h>
+#include <stdio.h>
+
+#include "control.h"
+#include "control_mem.h"
+#include "cpu.h"
+#include "hle.h"
+#include "rt.h"
+#include "tides_world.h"
+
+enum { TW_W = 16, TW_H = 12, TW_OX = 3, TW_OZ = 2 };
+
+// ---- flags of a 32 / 64 bit compare (SUBS), in bits 31..28, and an AArch64 condition on them
+uint64_t rt_tides_subs32(uint32_t a, uint32_t b) {
+    uint32_t r = a - b;
+    return (uint64_t)(r >> 31) << 31 | (uint64_t)(r == 0) << 30 | (uint64_t)(a >= b) << 29 |
+           (uint64_t)(((a ^ b) & (a ^ r)) >> 31) << 28;
+}
+
+uint64_t rt_tides_subs64(uint64_t a, uint64_t b) {
+    uint64_t r = a - b;
+    return (r >> 63) << 31 | (uint64_t)(r == 0) << 30 | (uint64_t)(a >= b) << 29 | (((a ^ b) & (a ^ r)) >> 63) << 28;
+}
+
+int rt_tides_cond(uint64_t nzcv, int cond) {
+    int n = (nzcv >> 31) & 1, z = (nzcv >> 30) & 1, cy = (nzcv >> 29) & 1, v = (nzcv >> 28) & 1, r;
+    switch (cond >> 1) {
+    case 0: r = z; break;
+    case 1: r = cy; break;
+    case 2: r = n; break;
+    case 3: r = v; break;
+    case 4: r = cy && !z; break;
+    case 5: r = n == v; break;
+    case 6: r = n == v && !z; break;
+    default: return 1;
+    }
+    return (cond & 1) ? !r : r;
+}
+
+// ---- section names: the column's letter, and back; the row's number as text (may be negative, or two digits)
+static const char k_letters[TW_W + 1] = "XYZABCDEFGHIJKLM";
+
+uint32_t rt_tides_world_letter(int32_t column) {
+    int i = column + TW_OX;
+    return i >= 0 && i < TW_W ? (uint32_t)k_letters[i] : (uint32_t)('A' + column);
+}
+
+uint32_t rt_tides_world_column(uint32_t letter) {
+    const char *p = letter && letter < 0x80 ? strchr(k_letters, (int)letter) : NULL;
+    return p ? (uint32_t)((int)(p - k_letters) - TW_OX) : letter - 'A';
+}
+
+// (the game then subtracts '1' from this for the row's index: "1" -> 0, "-1" -> -2, "10" -> 9; no text -> as before)
+uint32_t rt_tides_world_row_char(uint64_t text) {
+    const char *s = (const char *)(uintptr_t)text;
+    if (!s || !*s) return 0;
+    return (uint32_t)(atoi(s) + '0');
+}
+
+// ---- the map units' distance pass (PlacementMapMgr): every grid unit gets its distance in sections from the centre
+// and goes on the list the game then sorts. The game's own loop is unrolled for 10 x 8; it runs its first column,
+// then this redoes the whole grid and ends the loop.
+static int32_t s_dist_z;  // (the centre's row index, from the function's entry; the same thread reads it back at once)
+
+void rt_tides_world_dist_z(int32_t z) { s_dist_z = z; }
+
+static uint64_t s_map_mgr;  // (the map unit manager last seen, for the `world units` command)
+
+void rt_tides_world_dist(Cpu *c) {
+    uint64_t mgr = c->x[19];
+    s_map_mgr = mgr;
+    int32_t cx = (int32_t)c->x[8] + 1 + TW_OX, cz = s_dist_z + TW_OZ;  // (w8 is the centre's column, counted down once)
+    uint32_t count = LD32(mgr), cap = LD32(mgr + 0x24), n = 0;
+    uint64_t units = LD64(mgr + 8), list = LD64(mgr + 0x28);
+    for (uint32_t i = 0; i < TW_W * TW_H; i++) {
+        int32_t dx = cx - (int32_t)(i / TW_H), dz = cz - (int32_t)(i % TW_H);
+        if (dx < 0) dx = -dx;
+        if (dz < 0) dz = -dz;
+        uint64_t unit = units + ((uint64_t)(count > i ? i : 0) << 10);
+        ST32(unit + 0x384, dx > dz ? dx : dz);
+        if (n < cap) ST64(list + 8ull * n++, unit);
+    }
+    ST32(mgr + 0x20, n);
+    c->nzcv = 0x60000000ull;  // (equal: the game's loop over the columns is over)
+}
+
+// ---- the per-section lists' neighbours of an index (the game's table is for rows of 8)
+uint32_t rt_tides_world_neighbour(uint64_t i) {
+    static const int32_t k[8] = {1, -1, TW_H, -TW_H, TW_H + 1, -(TW_H - 1), TW_H - 1, -(TW_H + 1)};
+    return (uint32_t)k[i & 7];
+}
+
+// ---- the area maps (.beco): rows of runs (value, length). A vanilla file has rows * divisor == 8000 and is read by
+// the game's own code (x from -5000, z from -4000; past the old grid it gives the edge cell). A file with
+// rows * divisor >= 12000 is in the grown frame: rows from z -6000, runs from x -8000. Returns 1 when it answered.
+// The files seen (for the `world area` command): the lookup's own argument, and what it last answered.
+typedef struct { uint64_t file; int32_t rows, div, last; float x, z; uint64_t calls; } BecoSeen;
+static BecoSeen s_beco[8];
+
+static int32_t beco_value(uint64_t file, float x, float z, int grown) {
+    uint64_t head = LD64(file), offs = LD64(file + 8), data = LD64(file + 0x10);
+    int32_t rows = (int32_t)LD32(head + 4), div = (int32_t)LD32(head + 8);
+    float x0 = grown ? -8000.0f : -5000.0f, x1 = grown ? 7999.0f : 4999.0f, z0 = grown ? -6000.0f : -4000.0f;
+    if (!(x >= x0)) x = x0;
+    if (x > x1) x = x1;
+    if (!(z >= z0)) z = z0;
+    if (z > -z0) z = -z0;
+    int32_t xi = (int32_t)(x - x0 + 0.5f), row = (int32_t)(z - z0 + 0.5f) / div;
+    if (row > rows - 2) row = rows - 2;
+    if (row < 0) row = 0;
+    if (div == 10) xi /= 10;
+    int64_t a = (int32_t)LD32(offs + 4ll * row), b = (int32_t)LD32(offs + 4ll * row + 4);
+    int32_t acc = 0;
+    for (uint64_t p = data + 2 * a, e = data + 2 * b; a < b && p < e; p += 4) {
+        acc += (int16_t)LD16(p + 2);
+        if (xi < acc) return (int16_t)LD16(p);
+    }
+    return -1;
+}
+
+static int beco_grown(uint64_t file) {
+    uint64_t head = LD64(file);
+    int32_t rows = (int32_t)LD32(head + 4), div = (int32_t)LD32(head + 8);
+    return div > 0 && (int64_t)rows * div >= TW_H * 1000;
+}
+
+int rt_tides_world_beco(Cpu *c) {
+    uint64_t file = c->x[1], head = LD64(file);
+    int32_t div = (int32_t)LD32(head + 8);
+    if (div <= 0) return 0;
+    int grown = beco_grown(file);
+    float x = rt_vf32(c, 0), z = rt_vf32(c, 1);
+    int32_t value = beco_value(file, x, z, grown);
+    BecoSeen *s = NULL;
+    for (int i = 0; i < 8 && !s; i++)
+        if (s_beco[i].file == file || !s_beco[i].file) s = &s_beco[i];
+    if (s) *s = (BecoSeen){file, (int32_t)LD32(head + 4), div, value, x, z, s->file == file ? s->calls + 1 : 1};
+    if (!grown) return 0;  // (a vanilla file: the game's own code answers, the same value)
+    c->x[0] = (uint32_t)value;
+    return 1;
+}
+
+// ---- the `world` command (developer mode): what the grown world's streams are doing, for the proofs
+static uint64_t s_worlds[4];
+
+void tides_world_step(uint64_t world) {
+    for (int i = 0; i < 4; i++) {
+        if (s_worlds[i] == world) return;
+        if (!s_worlds[i]) { s_worlds[i] = world; return; }
+    }
+}
+
+RT_ON_RESET(tides_world_reset) {
+    s_map_mgr = 0;
+    memset(s_beco, 0, sizeof s_beco);
+    memset(s_worlds, 0, sizeof s_worlds);
+}
+
+static bool peek(uint64_t a, void *v, size_t n) { return control_mem_peek(a, v, n); }
+
+// world units: the grid units within `reach` sections of the centre (default 1), and any other that is not idle
+static void cmd_units(int reach, ControlReply *r) {
+    uint64_t mgr = s_map_mgr, units = 0;
+    uint32_t count = 0;
+    if (!mgr || !peek(mgr, &count, 4) || !peek(mgr + 8, &units, 8) || count < TW_W * TW_H) {
+        control_fail(r, "no map unit manager seen yet");
+        return;
+    }
+    control_field_int(r, "units", count);
+    int shown = 0;
+    for (uint32_t i = 0; i < TW_W * TW_H; i++) {
+        uint64_t u = units + ((uint64_t)i << 10), name = 0;
+        int32_t dist = 0, state = 0, first = 0, objs = 0;
+        int8_t xz[2] = {0, 0};
+        char text[24] = {0}, key[32], val[96];
+        if (!peek(u + 0x384, &dist, 4) || !peek(u + 0x34c, &state, 4) || !peek(u + 0x344, &first, 4) || !peek(u + 0x348, &objs, 4) ||
+            !peek(u + 0x350, xz, 2)) continue;
+        if (dist > reach && state == 0) continue;
+        if (peek(u + 0x10, &name, 8) && name > 0x10000) peek(name, text, sizeof text - 1);
+        snprintf(key, sizeof key, "u%03u", i);
+        snprintf(val, sizeof val, "%s col %d row %d dist %d state %d first %d objs %d", text, xz[0], xz[1] + 1, dist, state, first, objs);
+        control_field_str(r, key, val);
+        if (++shown >= 60) break;
+    }
+}
+
+// world bodies x0 x1 z0 z1 [moving]: the rigid bodies of every physics world inside that rectangle (name, place, 1/mass)
+#define HK_ACTIVE 0x40
+#define HK_INACTIVE 0x50
+#define HK_ISLAND_ENTITIES 0x60
+#define HK_FIXED_ISLAND 0x30   // hkpWorld: the island of fixed bodies (checked when listing: may be absent)
+#define HK_BODY_NAME 0xb0
+#define HK_BODY_POS 0x1a0
+#define HK_BODY_MASS_INV 0x22c
+
+static void cmd_bodies(int argc, char **argv, ControlReply *r) {
+    float x0 = strtof(argv[2], NULL), x1 = strtof(argv[3], NULL), z0 = strtof(argv[4], NULL), z1 = strtof(argv[5], NULL);
+    bool moving_only = argc > 6 && !strcmp(argv[6], "moving");
+    int shown = 0, total = 0, moving = 0;
+    for (int w = 0; w < 4 && s_worlds[w]; w++) {
+        static const int lists[] = {HK_ACTIVE, HK_INACTIVE};
+        for (int l = 0; l < 2; l++) {
+            uint64_t islands = 0;
+            uint32_t ni = 0;
+            if (!peek(s_worlds[w] + lists[l], &islands, 8) || !peek(s_worlds[w] + lists[l] + 8, &ni, 4) || ni > 8192) continue;
+            for (uint32_t i = 0; i < ni; i++) {
+                uint64_t isl = 0, bodies = 0;
+                uint32_t nb = 0;
+                if (!peek(islands + 8ull * i, &isl, 8) || isl < 0x10000 || !peek(isl + HK_ISLAND_ENTITIES, &bodies, 8) ||
+                    !peek(isl + HK_ISLAND_ENTITIES + 8, &nb, 4) || nb > 8192) continue;
+                for (uint32_t k = 0; k < nb; k++) {
+                    uint64_t body = 0, name = 0;
+                    float p[3], minv = 0;
+                    char text[40] = {0}, key[32], val[160];
+                    if (!peek(bodies + 8ull * k, &body, 8) || body < 0x10000 || !peek(body + HK_BODY_POS, p, sizeof p)) continue;
+                    if (!(p[0] >= x0 && p[0] <= x1 && p[2] >= z0 && p[2] <= z1)) continue;
+                    peek(body + HK_BODY_MASS_INV, &minv, 4);
+                    total++;
+                    moving += minv > 0;
+                    if ((moving_only && !(minv > 0)) || shown >= 80) continue;
+                    if (peek(body + HK_BODY_NAME, &name, 8) && (name &= ~1ull) > 0x10000) peek(name, text, sizeof text - 1);
+                    snprintf(key, sizeof key, "b%02d", shown++);
+                    snprintf(val, sizeof val, "%s w%d %s %.2f %.2f %.2f minv %.4f at %llx", text, w, l ? "asleep" : "awake", p[0], p[1], p[2],
+                             minv, (unsigned long long)body);
+                    control_field_str(r, key, val);
+                }
+            }
+        }
+    }
+    control_field_int(r, "bodies", total);
+    control_field_int(r, "moving", moving);
+}
+
+// world area [x z]: the area maps seen: their frame, what each last answered, and what each gives at (x, z)
+static void cmd_area(int argc, char **argv, ControlReply *r) {
+    bool at = argc >= 4;
+    float x = at ? strtof(argv[2], NULL) : 0, z = at ? strtof(argv[3], NULL) : 0;
+    for (int i = 0; i < 8 && s_beco[i].file; i++) {
+        BecoSeen s = s_beco[i];
+        uint64_t head = 0;
+        int32_t rows = 0;
+        char key[16], val[160];
+        if (!peek(s.file, &head, 8) || !peek(head + 4, &rows, 4) || rows != s.rows) continue;  // (gone)
+        int grown = beco_grown(s.file);
+        snprintf(key, sizeof key, "map%d", i);
+        int n = snprintf(val, sizeof val, "rows %d divisor %d frame %s calls %llu last %d at %.1f %.1f", s.rows, s.div,
+                         grown ? "grown" : "vanilla", (unsigned long long)s.calls, s.last, s.x, s.z);
+        if (at) snprintf(val + n, sizeof val - n, " here %d", beco_value(s.file, x, z, grown));
+        control_field_str(r, key, val);
+    }
+}
+
+static void cmd_world(int argc, char **argv, ControlReply *r) {
+    if (argc >= 2 && !strcmp(argv[1], "units")) { cmd_units(argc >= 3 ? atoi(argv[2]) : 1, r); return; }
+    if (argc >= 6 && !strcmp(argv[1], "bodies")) { cmd_bodies(argc, argv, r); return; }
+    if (argc >= 2 && !strcmp(argv[1], "area")) { cmd_area(argc, argv, r); return; }
+    control_field_str(r, "frame", "x -8000..8000, z -6000..6000: 16 x 12 sections (X Y Z A..J K L M, rows -1..10)");
+    control_field_int(r, "map_unit_manager", (int64_t)s_map_mgr);
+    for (int i = 0; i < 4 && s_worlds[i]; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "physics%d", i);
+        control_field_int(r, key, (int64_t)s_worlds[i]);
+    }
+}
+
+void tides_world_control_init(void) {
+    static const ControlCmd cmds[] = {
+        {"world", "[units [reach] | bodies <x0> <x1> <z0> <z1> [moving] | area [<x> <z>]]",
+         "Tides: the grown world: the map units near Link, the rigid bodies in a rectangle, the area maps' values", cmd_world},
+    };
+    control_register(cmds, 1);
+}

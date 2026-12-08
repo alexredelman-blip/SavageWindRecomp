@@ -57,6 +57,7 @@
 #include "../gamelib.h"
 #include "../window_size.h"
 #include "../tides_boat.h"
+#include "../tides_world.h"
 
 extern volatile int g_movie_playing;  // runtime/hle/movie.c: video decoders running
 extern volatile int g_movie_fps;      // runtime/hle/movie.c: the playing movie's frame rate
@@ -530,6 +531,7 @@ static PhysWorld *phys_world(uint64_t world, bool add) {
 // checks go on), with the solver's slowing and stopping scaled to the step
 int rt_phys_tick(uint64_t world) {
     tides_boat_step(world, g_frame_ratio);  // (Tides: the raft's helm, runtime/tides_boat.c)
+    tides_world_step(world);                // (Tides: the grown world's `world bodies` command)
     if (g_phys_tick < 0) g_phys_tick = env_int("SAVAGEWIND_PHYS_TICK", 1) != 0;
     if (!g_phys_tick) return 1;
     PhysWorld *p = phys_world(world, true);

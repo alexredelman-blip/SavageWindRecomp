@@ -13,6 +13,7 @@ The Link's Awakening patches this file held in LASRecomp are kept in the archive
 import struct
 
 from game_sites import adrp_page, sext
+import tides_world
 
 
 def _word(gen, a):
@@ -1789,4 +1790,8 @@ def table(sites):
             out[addr] = SHARED[frozenset(names)]
         else:
             raise AssertionError('sites %s share %#x: give them a SHARED patch' % (', '.join(names), addr))
+    # Tides of the Wild: the grown world (tools/tides_world.py; 1.9.0 addresses, each patch asserts its instruction)
+    for addr, patch in tides_world.table().items():
+        assert addr not in out, 'tides_world %#x is already patched' % addr
+        out[addr] = patch
     return out

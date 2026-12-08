@@ -237,6 +237,17 @@ int rt_tides_world_far_cull(uint64_t pos) {
     return x >= -5000.0f && x < 5000.0f && z >= -4000.0f && z < 4000.0f;
 }
 
+// ---- a physics world's set-up: its corner, half size and centre from the corner, as the game is about to use them
+void rt_tides_world_phys_bounds(Cpu *c) {
+    float v[9];
+    memcpy(v, (const void *)(uintptr_t)(c->x[29] - 0x20), 12);       // corner
+    memcpy(v + 3, (const void *)(uintptr_t)(c->x[29] - 0x2c), 12);   // half size
+    memcpy(v + 6, (const void *)(uintptr_t)(c->x[29] - 0x38), 8);    // centre x, (y is set after this)
+    v[8] = rt_vf32(c, 3);
+    LOG("[tides world] physics world kind %u (stage kind %u, part %u): corner %.0f %.0f, half size %.0f %.0f %.0f, centre from the corner %.0f %.0f" "\n",
+        (unsigned)c->x[22], (unsigned)c->x[23], (unsigned)c->x[25], v[0], v[2], v[3], v[4], v[5], v[6], v[8]);
+}
+
 // ---- is the position (three floats) inside the old 10 x 8 km grid
 int rt_tides_world_old_grid(uint64_t pos) {
     float x, z;

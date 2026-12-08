@@ -196,8 +196,25 @@ PATCHES = {
     # ---- the physics worlds' extent (corner, half size, centre from the corner)
     0x700157f044: raw(0x72b8b388, '{ c->x[8] = %#xu; }' % F(-8000.0)),                              # movk w8, #0xc59c, lsl #16
     0x700157f068: movf(-4000.0, -6000.0),
+    # MainField's worlds are four quarters of the grid (measured 8 Dec, run r17): each a half size of 2500 x 2000 round
+    # a centre 2500 or 7500, 2000 or 6000 from the corner -> 4000 x 3000 round 4000 or 12000, 3000 or 9000
+    0x700157f07c: raw(0x72a8a388, '{ c->x[8] = %#xu; }' % F(4000.0)),                              # movk w8, #0x451c, lsl #16 (2500.0)
+    0x700157f084: movf(2000.0, 3000.0),
+    0x700157f0b4: raw(0x72a8bd48, '{ c->x[8] = %#xu; }' % F(12000.0)),                             # movk w8, #0x45ea, lsl #16 (7500.0)
+    0x700157f0bc: movf(2000.0, 3000.0),
+    0x700157f398: raw(0x72a8bd48, '{ c->x[8] = %#xu; }' % F(12000.0)),
+    0x700157f3a8: flit(0x70016a15ac, 6000.0, 9000.0),
+    # the worlds' ground height field: 20000 x 20000 samples of 0.5 m from the corner (10 km) -> 32000 (16 km)
+    0x700157f178: raw(0xf2c9c409, '{ c->x[9] = 0x00007d0000007d00ull; }'),                         # movk x9, #0x4e20, lsl #32
+    # the physics worlds' own box (their broad phase): a cube of the system's world size and margin, 10000 + 100 m
+    # (measured 8 Dec, run r20: +-5050 on every axis; no moving body lived past it, runs r10 to r19) -> 16000 + 100
+    0x7001573188: raw(0x1e212800, '{ float v_ = rt_vf32(c, 0) + rt_vf32(c, 1); if (v_ > 10000.0f && v_ < 10200.0f) v_ += 6000.0f; '
+                                  'uint32_t u_; __builtin_memcpy(&u_, &v_, 4); c->v[0] = (__uint128_t)u_; }'),   # fadd s0, s0, s1
     0x700157f0e8: movf(4000.0, 6000.0),
     0x700157f0ec: raw(0xf2e89f48, '{ c->x[8] = %#xull; }' % (F(2000.0) << 32 | F(8000.0))),         # movk x8, #0x44fa, lsl #48
+    # (every path joins here: the extent is logged once per world, for the proofs)
+    0x700157f164: raw(0x90000008, '{ extern void rt_tides_world_phys_bounds(Cpu *); rt_tides_world_phys_bounds(c); c->x[8] = 0x7001677000ull; }',
+                      mask=0x9f00001f),                                                             # adrp x8, ...
     0x700157f120: flit(LIT_P5000, 5000.0, 8000.0),
     0x700157f124: movf(4000.0, 6000.0),
     # ---- the map units (PlacementMapMgr): 192 grid units; a unit's index is (column + 3) * 12 + (row index + 2)
@@ -307,6 +324,7 @@ PATCHES = {
     0x7000b15e84: movz(0x27, H * 5 - 1), 0x7000b15e90: movf(4000.0, 6000.0), 0x7000b15ea8: cmp(0x27, H * 5 - 1),
     0x7000b16020: cmp(0x27, H * 5 - 1), 0x7000b16030: cmp(0x31, W * 5 - 1),
     0x7000b1634c: flit(LIT_M5000, -5000.0, -8000.0), 0x7000b1638c: movf(-4000.0, -6000.0),
+    0x7000b0c978: movz(-5000, -8000), 0x7000b0cbfc: movz(-4000, -6000),
     # ---- grass (two long functions): cells are made inside the world only. Each keeps the x edges in registers from
     # one load and makes the z edges anew after every call
     0x70013bb0b4: flit(LIT_M5000, -5000.0, -8000.0), 0x70013bb0bc: flit(LIT_P5000, 5000.0, 8000.0),

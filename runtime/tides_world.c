@@ -16,6 +16,7 @@
 #include "control_mem.h"
 #include "cpu.h"
 #include "hle.h"
+#include "mods.h"
 #include "rt.h"
 #include "tides_world.h"
 
@@ -66,6 +67,32 @@ uint32_t rt_tides_world_row_char(uint64_t text) {
     const char *s = (const char *)(uintptr_t)text;
     if (!s || !*s) return 0;
     return (uint32_t)(atoi(s) + '0');
+}
+
+// ---- does a section have a map unit: the game's own 80 as the game says; a new one when the stage is MainField and a
+// mod holds its Static or Dynamic unit file (the game's own copy of them is the add-on content's, or the base's)
+#define MAINFIELD_STAGE_VTABLE 0x7001cc80a8ull  // (1.9.0: the MainField stage's map unit interface)
+static int8_t s_unit_known[TW_W][TW_H];         // 0: not asked yet, 1: there, 2: not there
+
+uint32_t rt_tides_world_unit_exists(uint64_t stage, int32_t column, int32_t row, uint32_t named) {
+    if (!(named & 1)) return 0;
+    if (column >= 0 && column < 10 && row >= 0 && row < 8) return 1;
+    int i = column + TW_OX, j = row + TW_OZ;
+    if (i < 0 || i >= TW_W || j < 0 || j >= TW_H || LD64(stage) != MAINFIELD_STAGE_VTABLE) return 0;
+    const char *field = (const char *)(uintptr_t)LD64(stage + 0x1a8);
+    if (!field || strcmp(field, "MainField")) return 0;
+    if (!s_unit_known[i][j]) {
+        static const char *const subs[] = {"aoc/0010/", ""}, *const kinds[] = {"Static", "Dynamic"};
+        char rel[96], host[1024];
+        bool there = false;
+        for (int a = 0; a < 2 && !there; a++)
+            for (int k = 0; k < 2 && !there; k++) {
+                snprintf(rel, sizeof rel, "Map/MainField/%c-%d/%c-%d_%s.smubin", k_letters[i], row + 1, k_letters[i], row + 1, kinds[k]);
+                there = mods_find_file(subs[a], rel, host, sizeof host, NULL, 0);
+            }
+        s_unit_known[i][j] = there ? 1 : 2;
+    }
+    return s_unit_known[i][j] == 1;
 }
 
 // ---- the map units' distance pass (PlacementMapMgr): every grid unit gets its distance in sections from the centre
@@ -151,6 +178,24 @@ int rt_tides_world_beco(Cpu *c) {
     return 1;
 }
 
+// ---- FarModelCullMgr (which far models are hidden from where Link is): its tables are for the old grid's sections and
+// the vanilla land. 1: cull as the game does (inside the old grid); 0: cull nothing.
+int rt_tides_world_far_cull(uint64_t pos) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SAVAGEWIND_TIDES_FAR_CULL");
+        on = !(e && *e == '0');
+    }
+    if (!on) return 0;
+    float x, z;
+    memcpy(&x, (const void *)(uintptr_t)pos, 4);
+    memcpy(&z, (const void *)(uintptr_t)(pos + 8), 4);
+    return x >= -5000.0f && x < 5000.0f && z >= -4000.0f && z < 4000.0f;
+}
+
+// ---- Hero's Path: is this point recorded (inside the old grid only: the track's packing holds no more)
+int rt_tides_world_track(float x, float z) { return x > -5000.0f && x < 5000.0f && z > -4000.0f && z < 4000.0f; }
+
 // ---- the `world` command (developer mode): what the grown world's streams are doing, for the proofs
 static uint64_t s_worlds[4];
 
@@ -163,6 +208,7 @@ void tides_world_step(uint64_t world) {
 
 RT_ON_RESET(tides_world_reset) {
     s_map_mgr = 0;
+    memset(s_unit_known, 0, sizeof s_unit_known);
     memset(s_beco, 0, sizeof s_beco);
     memset(s_worlds, 0, sizeof s_worlds);
 }

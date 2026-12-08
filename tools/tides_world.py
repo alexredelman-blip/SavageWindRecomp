@@ -209,6 +209,9 @@ PATCHES = {
     0x700109e48c: movz(0x50, W * H),
     0x700109e514: addi(-0x50, -W * H),
     0x700109e6b0: addi(-0x4f, -(W * H - 1)),
+    # a new section has a unit only when the mod has its files (the game's own 80 always have theirs)
+    0x700109e868: raw(0x2a0003f4, '{ extern uint32_t rt_tides_world_unit_exists(uint64_t, int32_t, int32_t, uint32_t); '
+                                  'c->x[20] = rt_tides_world_unit_exists(c->x[22], (int32_t)c->x[21], (int32_t)c->x[20], (uint32_t)c->x[0]); }'),  # mov w20, w0
     # the distance pass (which units are near): the centre's row at entry, the whole grid at the first column's end
     0x700109ff40: raw(0x1a8d0051, '{ extern void rt_tides_world_dist_z(int32_t); c->x[17] = (uint32_t)((c->nzcv >> 30) & 1 ? c->x[2] : c->x[13]); '
                                   'rt_tides_world_dist_z((int32_t)c->x[17]); }'),                 # csel w17, w2, w13, eq
@@ -292,6 +295,17 @@ PATCHES = {
     # ---- grass and the like: cells are made inside the world only
     0x70013bb050: movf(-4000.0, -6000.0), 0x70013bb054: movf(4000.0, 6000.0),
     0x70013bb0b4: flit(LIT_M5000, -5000.0, -8000.0), 0x70013bb0bc: flit(LIT_P5000, 5000.0, 8000.0),
+    # ---- FarModelCullMgr: its tables (which far models are hidden from each 62.5 m cell) cover the old grid only, as
+    # the vanilla land lies: past the old grid nothing is culled (SAVAGEWIND_TIDES_FAR_CULL=0: nowhere)
+    0x7001225db0: raw(0x37100008 | ((0x7001225e04 - 0x7001225db0) // 4) << 5,
+                      '{ extern int rt_tides_world_far_cull(uint64_t); if (((uint32_t)c->x[8] >> 2 & 1) && '
+                      'rt_tides_world_far_cull(c->x[20])) goto L_7001225e04; }'),                 # tbnz w8, #2, ...
+    # ---- Hero's Path: a point packs x in 13 bits and z in 12 (+-4095), its cell index in 12: past the old grid
+    # nothing is recorded (a wrong track otherwise), until the map screen is redone
+    0x7000e7444c: raw(0xa9bd7bfd, '{ extern int rt_tides_world_track(float, float); if (!rt_tides_world_track(rt_vf32(c, 0), rt_vf32(c, 1))) return; '
+                                  'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),   # stp x29, x30, [sp, #-0x30]!
+    0x7000e746c0: raw(0xa9bd7bfd, '{ extern int rt_tides_world_track(float, float); if (!rt_tides_world_track(rt_vf32(c, 0), rt_vf32(c, 1))) return; '
+                                  'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),
     # ---- the map screen's pin: a place inside the world
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),

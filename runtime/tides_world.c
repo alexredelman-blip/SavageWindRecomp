@@ -98,6 +98,18 @@ uint32_t rt_tides_world_unit_exists(uint64_t stage, int32_t column, int32_t row,
                 snprintf(rel, sizeof rel, "Map/MainField/%c-%d/%c-%d_%s.smubin", k_letters[i], row + 1, k_letters[i], row + 1, kinds[k]);
                 there = mods_find_file(subs[a], rel, host, sizeof host, NULL, 0);
             }
+        if (there) {  // (the game loads every unit's TeraTree file at the stage's start and crashes without one: run r5)
+            char host2[1024];
+            bool tree = false;
+            for (int a = 0; a < 2 && !tree; a++) {
+                snprintf(rel, sizeof rel, "Map/MainField/%c-%d/%c-%d_TeraTree.sblwp", k_letters[i], row + 1, k_letters[i], row + 1);
+                tree = mods_find_file(subs[a], rel, host2, sizeof host2, NULL, 0);
+            }
+            if (!tree) {
+                LOG("[tides world] new section %c-%d has unit files but no %c-%d_TeraTree.sblwp: left without a unit" "\n", k_letters[i], row + 1, k_letters[i], row + 1);
+                there = false;
+            }
+        }
         s_unit_known[i][j] = there ? 1 : 2;
         if (there) LOG("[tides world] new section %c-%d has a unit (%s)\n", k_letters[i], row + 1, host);
     }
@@ -270,13 +282,17 @@ static void cmd_units(int reach, ControlReply *r) {
         uint64_t u = units + ((uint64_t)i << 10), name = 0;
         int32_t dist = 0, state = 0, first = 0, objs = 0;
         int8_t xz[2] = {0, 0};
-        char text[24] = {0}, key[32], val[96];
+        char text[48] = {0}, key[32], val[160];
         if (!peek(u + 0x384, &dist, 4) || !peek(u + 0x34c, &state, 4) || !peek(u + 0x344, &first, 4) || !peek(u + 0x348, &objs, 4) ||
             !peek(u + 0x350, xz, 2)) continue;
-        if (dist > reach && state == 0) continue;
+        if (dist > reach) continue;
         if (peek(u + 0x10, &name, 8) && name > 0x10000) peek(name, text, sizeof text - 1);
         snprintf(key, sizeof key, "u%03u", i);
-        snprintf(val, sizeof val, "%s col %d row %d dist %d state %d first %d objs %d", text, xz[0], xz[1] + 1, dist, state, first, objs);
+        int32_t f340 = 0, kind = 0;
+        uint8_t b1 = 0;
+        peek(u + 0x340, &f340, 4); peek(u + 0x388, &kind, 4); peek(u + 1, &b1, 1);
+        snprintf(val, sizeof val, "%s col %d row %d dist %d state %d first %d objs %d f340 %d kind %d b1 %d", text + (strlen(text) > 14 ? 14 : 0), xz[0],
+                 xz[1] + 1, dist, state, first, objs, f340, kind, b1);
         control_field_str(r, key, val);
         if (++shown >= 60) break;
     }

@@ -50,6 +50,7 @@
 #include "../../perfcount.h"
 #include "../hud_scale.h"
 #include "../../tides_boat.h"
+#include "tides_haze.h"
 
 static uint64_t stat_build_waits;  // draws that waited for their pipeline (draw_must_happen)
 static uint64_t stat_links_now;    // pipelines linked on the render thread within the frame's budget (link_now)
@@ -3285,6 +3286,61 @@ static char *cascade_blend_source(const ShaderInfo *si, int stage) {
     return o;
 }
 
+// (Tides G08) What the haze's shader (tides_haze.c) needs from the renderer, into Tides' block (tides_boat.h, floats 23
+// to 27), while a haze or a cutoff is set (floats 21, 22):
+//   - [24], [25]: the view depth in metres of the scene's linear depth d (the distance blur's t0), d x [24] + [25]. The
+//     game writes that texture once a frame (fs 12830618e610fcbb, read in its translation) from the hardware depth h as
+//     A / (1 - h B) - A, which is A (z / near - 1) for the view depth z: with A = near / (far - near) it is
+//     (z - near) / (far - near), so z = near + d (far - near), the world camera's planes (rt_world_projection; far is
+//     25000). A as the game last set it is noted (tides_haze_note) and logged against the planes once, to check this
+//     in a run; SAVAGEWIND_TIDES_HAZE_DEPTH=<metres at d = 1> sets the scale outright.
+//   - [26], [27]: the tangents of half the view's width and height, the second negative where the picture's rows run
+//     downward (as fg_ysign; SAVAGEWIND_TIDES_HAZE_YSIGN=1 / -1 to test).
+//   - [23]: 1 with Video > Depth of field on (the blur's own alpha kept), 0 off (the draw is kept for the haze alone).
+// Without a world camera yet (no projection made) the haze is off for the draw (floats 21 and 22 zeroed).
+static _Atomic uint32_t th_lin_a_bits;   // the linear depth's A (the writer's cb3[0][0]) as last drawn
+static void tides_haze_fill(float *b) {
+    if (!(b[21] > 0 || b[22] > 0)) return;
+    float w[4];   // tan(fovy / 2), aspect, near, far
+    rt_world_projection(w);
+    if (!(w[0] > 0 && w[1] > 0 && w[2] > 0 && w[3] > w[2])) { b[21] = b[22] = 0; return; }
+    static float ysign, depth1 = -1;
+    if (!ysign) {
+        const char *e = getenv("SAVAGEWIND_TIDES_HAZE_YSIGN"), *d = getenv("SAVAGEWIND_TIDES_HAZE_DEPTH");
+        depth1 = d && atof(d) > 0 ? (float)atof(d) : 0;
+        ysign = e && atof(e) != 0 ? (atof(e) > 0 ? 1.0f : -1.0f) : renderer_origin_lower_left() ? 1.0f : -1.0f;
+    }
+    b[23] = g_settings.depth_of_field ? 1.0f : 0.0f;
+    b[24] = depth1 > 0 ? depth1 : w[3] - w[2], b[25] = w[2];
+    b[26] = w[0] * w[1], b[27] = w[0] * ysign;
+}
+// A draw of the frame, for the haze: the linear depth's writer leaves its A; the distance blur's first draw with a haze
+// set logs what the haze works with (once), for the first run's check
+static void tides_haze_note(uint64_t fs_hash) {
+    if (fs_hash == UINT64_C(0x12830618e610fcbb)) {
+        Range u = st.ubuf[1][0];   // (fragment stage, cb3)
+        if (u.addr >= GUEST_LO && u.size >= 8 && u.addr + 8 <= GUEST_HI) {
+            uint32_t a;
+            memcpy(&a, (const void *)(uintptr_t)u.addr, 4);
+            atomic_store_explicit(&th_lin_a_bits, a, memory_order_relaxed);
+        }
+    } else if (fs_hash == UINT64_C(0xf7731492223eb16a)) {
+        static int logged;
+        if (logged || !tides_haze_on()) return;
+        logged = 1;
+        float b[32], a, w[4];
+        uint32_t ab = atomic_load_explicit(&th_lin_a_bits, memory_order_relaxed);
+        memcpy(&a, &ab, 4);
+        rt_world_projection(w);
+        tides_shader_block(b);
+        tides_haze_fill(b);
+        LOG("[tides haze] density %g per m, tone %g, cutoff %g m (fade %g m); view depth = d x %g + %g m (the camera: near %g, far %g; the "
+            "linear depth's own A %g gives %g m at d = 1); tangents %g, %g; pitch sine %g; the blur kept %g; blend %x %x %x %x %x %x\n",
+            b[21], b[31], b[22], b[30], b[24], b[25], w[2], w[3], a, a > 0 ? w[2] / a : 0.0f, b[26], b[27], b[28], b[23],
+            st.blend[0][1], st.blend[0][2], st.blend[0][3], st.blend[0][4], st.blend[0][5], st.blend[0][6]);
+    }
+}
+
 // A shader of our own in place of a translated one (Tides of the Wild, water stage W3): with SAVAGEWIND_GLSL_DIR set,
 // a stage whose translated source hashes to <h> (FNV-1a 64 of the text without its "// pc" marks, the hash `[glsl-swap]` logs and
 // SAVAGEWIND_SAVE_MSL writes into <save dir>/by-text/) is compiled from <dir>/<h>_<vs|fs|cs>.glsl when that file
@@ -3410,9 +3466,17 @@ static char *swap_source(const ShaderInfo *si, int stage) {
 // same source, else the precompiled library never matches).
 static char *fixed_source(const ShaderInfo *si, int stage) {
     char *o = swap_source(si, stage);
-    if (o) return o;
-    o = blur_edge_source(si, stage);
-    return o ? o : cascade_blend_source(si, stage);
+    if (!o) o = blur_edge_source(si, stage);
+    if (!o) o = cascade_blend_source(si, stage);
+    // (Tides G08) the sea haze and the far cutoff, in the distance blur's source (the game's or the fixed one: tides_haze.c)
+    char *h = tides_haze_source(o ? o : si->msl, stage == STAGE_FRAGMENT, si->ntex);
+    if (h) {
+        static int nlog;
+        if (nlog++ < 2) LOG("[tides haze] the distance blur's shader carries the haze and the cutoff\n");
+        free(o);
+        o = h;
+    }
+    return o;
 }
 
 static StageBuild *stage_build(const ShaderInfo *si, int stage, const char *name) {
@@ -8889,12 +8953,13 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
     if (p->has_tint[set]) {
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = 19,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        // (Tides water W4) the tint's 8 floats, then the boat's 24 for our own shaders (tides_shader_block): translated
-        // shaders declare `vec4 ltint[2]` and read the first 32 bytes only
-        float blk[32];
+        // (Tides water W4) the tint's 8 floats, then Tides' 32 for our own shaders (tides_shader_block; the haze's from
+        // the renderer: tides_haze_fill): translated shaders declare `vec4 ltint[2]` and read the first 32 bytes only
+        float blk[40];
         if (tint) memcpy(blk, tint, 8 * sizeof(float));
         else memset(blk, 0, 8 * sizeof(float));
         tides_shader_block(blk + 8);
+        tides_haze_fill(blk + 8);
         bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, blk, sizeof blk, 256), sizeof blk);
         w[n].pBufferInfo = &bi[n];
         n++;
@@ -10300,7 +10365,9 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (bloom) { stat_skipped++; return; }
     }
-    if (!g_settings.depth_of_field && g_cur_fs_hash == UINT64_C(0xf7731492223eb16a)) { stat_skipped++; return; }
+    // (Tides G08: with a haze or a cutoff set the draw stays, for the haze alone: tides_haze.c)
+    if (!g_settings.depth_of_field && g_cur_fs_hash == UINT64_C(0xf7731492223eb16a) && !tides_haze_on()) { stat_skipped++; return; }
+    tides_haze_note(g_cur_fs_hash);
     // Map zoom blur off: as it opens and after each zoom, the world map blurs the screen (1280x720, four passes each
     // way) and blends that back over the map for about half a second, through a mask and a ramp. Its two blend draws
     // are skipped while the map is open (the blur passes themselves are shared with other effects): known open from the

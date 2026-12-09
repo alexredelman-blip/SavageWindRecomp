@@ -141,6 +141,8 @@ static void cmd_get(int argc, char **argv, ControlReply *r) {
             if (tides_setting("sea_level", NULL, &tv)) control_field_num(r, "sea_level", tv);
             if (tides_setting("haze_density", NULL, &tv)) control_field_num(r, "haze_density", tv);
             if (tides_setting("cutoff_m", NULL, &tv)) control_field_num(r, "cutoff_m", tv);
+            if (tides_setting("cutoff_fade_m", NULL, &tv)) control_field_num(r, "cutoff_fade_m", tv);
+            if (tides_setting("haze_tone", NULL, &tv)) control_field_num(r, "haze_tone", tv);
         }
     }
 }
@@ -176,11 +178,16 @@ static void cmd_set(int argc, char **argv, ControlReply *r) {
         control_field_str(r, "applied", "live");
         return;
     }
-    if (!strcmp(argv[1], "haze_density") || !strcmp(argv[1], "cutoff_m")) {  // (Tides G08: kept and reported; no effect yet)
+    if (!strcmp(argv[1], "haze_density") || !strcmp(argv[1], "cutoff_m") || !strcmp(argv[1], "cutoff_fade_m") || !strcmp(argv[1], "haze_tone")) {  // (Tides G08)
         double tv;
-        if (!tides_setting(argv[1], argv[2], &tv)) { control_fail(r, "%s must be a number from 0 up (0: none)", argv[1]); return; }
+        if (!tides_setting(argv[1], argv[2], &tv)) {
+            control_fail(r, "%s must be %s", argv[1], !strcmp(argv[1], "haze_density") ? "a density per metre from 0 (none) to 0.01"
+                         : !strcmp(argv[1], "cutoff_m") ? "metres from 0 (none) to 1000000" : !strcmp(argv[1], "cutoff_fade_m") ? "metres from 1 to 5000"
+                         : "a share from 0.2 to 1.5");
+            return;
+        }
         control_field_num(r, argv[1], tv);
-        control_field_str(r, "applied", "kept: nothing draws a haze or a cutoff yet");
+        control_field_str(r, "applied", "live");   // (the picture from the next frame; actors already made stay until they are passed)
         return;
     }
     if (!strcmp(argv[1], "hdr_preset")) {  // (0 Off, 1..3 a saved slot: apply the whole look)

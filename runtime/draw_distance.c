@@ -55,6 +55,12 @@
 // models' and the distant trees' factor; SAVAGEWIND_GRASS_BLADES / _QUADS=<x>: the grass layers' factors;
 // SAVAGEWIND_GRASS_PROBE=1: their numbers in the log; SAVAGEWIND_DRAWDIST_AT=<frame>:<level>,...: levels in one run.
 // SAVAGEWIND_NEAR_MAX=<m>: the nearer actors' cap; SAVAGEWIND_NEAR_MIN=<m>: actors nearer than it at the game's distance.
+//
+// Tides of the Wild (ACCEPTANCE_GATES G08): with a cutoff set (tides_cutoff_m: the mod's Tides/Haze.txt, `set cutoff_m`)
+// no actor is kept past the cutoff + CUT_MARGIN_FAR (the far models, whose own distance is FAR_DIST or more) or
+// + CUT_MARGIN (the others), and the terrain's distant trees end at the cutoff, whatever the level. Past the cutoff the
+// haze's shader shows nothing of the world anyway (nvn/vulkan/tides_haze.c); the margins keep a model whose middle is
+// past the cutoff while a part of it still reaches inside. Distances only ever get shorter by it, as Potato's do.
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -62,10 +68,13 @@
 
 #include "hle.h"
 #include "settings.h"
+#include "tides_boat.h"
 
 #define FAR_DIST 2000.0f  // (metres)
 #define NEAR_MAX 1000.0f  // (metres: the nearer actors' scaled distance at most)
 #define FAR_MAX 1.5f
+#define CUT_MARGIN 300.0f       // (metres past the Tides cutoff: actors)
+#define CUT_MARGIN_FAR 1000.0f  // (far models: their pieces are up to about a kilometre across)
 
 // the level in use: the setting's, or (tests) SAVAGEWIND_DRAWDIST_AT=<script frame>:<level 0-3>,... from that frame of
 // SAVAGEWIND_SCRIPT_CLOCK on, so one run (one weather, one camera) shows several levels
@@ -352,6 +361,8 @@ void rt_tree_ranges(uint64_t tree) {
     float fn = env_factor("SAVAGEWIND_TREE_NEAR", &env_near), ff = env_factor("SAVAGEWIND_TREE_FAR", &env_far);
     for (int k = 0; k < 5; k++)  // (Original: x 1, the game's own bits)
         want[k] = t[i].game[k] * (k < 2 ? (fn > 0 ? fn : fnear) : (ff > 0 ? ff : f));
+    float cut = (float)tides_cutoff_m();  // (Tides G08: no distant tree past the cutoff; never under where they fade in)
+    if (cut > 0 && want[2] > cut && cut > want[0] + want[1]) want[2] = cut;
     if (!memcmp(want, r, sizeof want)) return;  // (nothing to write)
     memcpy(r, want, sizeof want);
     memcpy(t[i].set, want, sizeof want);
@@ -363,7 +374,8 @@ void rt_tree_ranges(uint64_t tree) {
 // the game takes 100) -> the scale to use
 uint32_t rt_traverse_scale(uint32_t scale, uint32_t dist) {
     float f = draw_distance_factor();
-    if (f == 1.0f) return scale;  // (Original: the game's own, bit for bit)
+    float cut = (float)tides_cutoff_m();  // (Tides G08)
+    if (f == 1.0f && !(cut > 0)) return scale;  // (Original: the game's own, bit for bit)
     static float near_max = -1, near_min = -1;
     if (near_max < 0) {
         const char *a = getenv("SAVAGEWIND_NEAR_MAX"), *b = getenv("SAVAGEWIND_NEAR_MIN");
@@ -375,6 +387,10 @@ uint32_t rt_traverse_scale(uint32_t scale, uint32_t dist) {
     if (game >= FAR_DIST) f = far_factor();
     else if (game < near_min) f = 1.0f;
     else if (f > 1.0f && game * f > near_max) f = game < near_max ? near_max / game : 1.0f;  // (never below the game's)
-    s.f *= f;
+    if (f != 1.0f) s.f *= f;
+    if (cut > 0) {  // (the actor's distance, after the level's factor, at most the cutoff and its margin)
+        float own = d.f > 0 ? d.f : 100.0f, most = cut + (game >= FAR_DIST ? CUT_MARGIN_FAR : CUT_MARGIN);
+        if (own * s.f > most) s.f = most / own;
+    }
     return s.u;
 }

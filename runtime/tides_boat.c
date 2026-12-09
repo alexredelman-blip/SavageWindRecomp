@@ -169,12 +169,13 @@ typedef struct {
     // screen follows the boat's heading: which of his facing fields are kept on the bow (bits: 1 his yaw, 2 his matrices;
     // 0: none, as before; face_link below)
     double face_bow;
-    // (ACCEPTANCE_GATES G08, the PERF unit) the sea haze's density and the islands' draw-distance cutoff. KEYS AND PLUMBING
-    // ONLY so far: nothing in the fork draws a haze or cuts islands off yet, so both are 0 = none (the game's own fog and
-    // draw distances alone, as before). A value set here is kept, reported (`get haze_density`, `get cutoff_m`) and handed
-    // to our own shaders (tides_shader_block [21], [22]); it changes nothing on screen until a shader reads it.
-    double haze_density;  // 1/m (0: no haze of ours)
-    double cutoff_m;      // m from the camera (0: no cutoff of ours)
+    // (ACCEPTANCE_GATES G08, the PERF unit) the sea haze and the islands' draw-distance cutoff (the haze section below).
+    // Both 0 = none: the game's own air and draw distances alone, as before. Set by the mod's romfs/Tides/Haze.txt,
+    // SAVAGEWIND_TIDES_HAZE, `set` / `get haze_density | cutoff_m | cutoff_fade_m`, or as feel keys.
+    double haze_density;  // 1/m: the share of what is seen through d metres of air that is haze is 1 - e^(-density x d)
+    double cutoff_m;      // m from the camera: past it nothing of the world is shown (0: no cutoff of ours)
+    double cutoff_fade;   // m: what is shown fades out over this distance before the cutoff
+    double haze_tone;     // the haze's colour as a share of the low sky's (1: the sky's own; under 1: nearer the far sea's)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -186,6 +187,7 @@ static Feel feel = {
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .prompt_deck = 0.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.57, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
     .face_bow = 3.0,
+    .cutoff_fade = 200.0, .haze_tone = 0.65,
 };
 
 // ---- the sea's level (m): ONE number for everything here that stands on the sea (the boat's rest height, the swimmer's
@@ -233,6 +235,75 @@ static void sea_level_set(double v) {
     atomic_store_explicit(&g_sea_known, 1, memory_order_release);
 }
 
+// ---- the sea haze and the far cutoff (ACCEPTANCE_GATES G08). The numbers live in `feel` (haze_density, cutoff_m,
+// cutoff_fade); the picture is made by the renderer in the game's own distance blur pass (nvn/vulkan/exec.c
+// tides_haze_source), and the far models and the distant trees stop at the cutoff by the game's own distances
+// (draw_distance.c). The mod sets them in romfs/Tides/Haze.txt: lines `density <1/m>`, `cutoff <m>`, `fade <m>`,
+// `tone <share>` (any of them; or two bare numbers, the density and the cutoff).
+// SAVAGEWIND_TIDES_HAZE=<density>,<cutoff>[,<fade>[,<tone>]] overrides the file. Without either: none (0, 0), as before. Read once at the first use and again after a reset (a `set` holds
+// until then).
+#define HAZE_DENSITY_MAX 0.01     // 1/m (at 0.01 the air is opaque at 500 m)
+#define HAZE_CUTOFF_MAX 1e6       // m
+static bool haze_values_ok(double d, double c, double f, double t) {
+    return d >= 0 && d <= HAZE_DENSITY_MAX && c >= 0 && c <= HAZE_CUTOFF_MAX && f >= 1 && f <= 5000 && t >= 0.2 && t <= 1.5;
+}
+static _Atomic int g_haze_known;
+static _Atomic uint32_t g_cam_sin_bits, g_cam_cos_bits = 0x3f800000u;  // the camera's pitch (its sine and cosine, float bits)
+bool control_camera_view(float view[12]);  // the world camera's view matrix (the backend; false: none)
+static void haze_load(void) {
+    if (atomic_load_explicit(&g_haze_known, memory_order_acquire)) return;
+    double d = 0, c = 0, f = 200.0, t = 0.65;
+    const char *e = getenv("SAVAGEWIND_TIDES_HAZE"), *from = NULL;
+    char host[1024];
+    if (e && *e) {
+        from = sscanf(e, "%lf,%lf,%lf,%lf", &d, &c, &f, &t) >= 2 ? "SAVAGEWIND_TIDES_HAZE" : NULL;
+        if (!from) LOG("[tides haze] SAVAGEWIND_TIDES_HAZE is not <density>,<cutoff>[,<fade>[,<tone>]]: no haze, no cutoff\n");
+    } else if (mods_find_file("", "Tides/Haze.txt", host, sizeof host, NULL, 0)) {
+        FILE *fp = fopen(host, "r");
+        char line[160];
+        int bare = 0;
+        while (fp && fgets(line, sizeof line, fp)) {
+            double v, w;
+            if (sscanf(line, " density %lf", &v) == 1) d = v;
+            else if (sscanf(line, " cutoff %lf", &v) == 1) c = v;
+            else if (sscanf(line, " fade %lf", &v) == 1) f = v;
+            else if (sscanf(line, " tone %lf", &v) == 1) t = v;
+            else if (!bare && sscanf(line, " %lf %lf", &v, &w) == 2) d = v, c = w, bare = 1;
+        }
+        if (fp) fclose(fp);
+        from = "the mod's Tides/Haze.txt";
+    }
+    if (from && !haze_values_ok(d, c, f, t)) {
+        LOG("[tides haze] %s: density %g, cutoff %g, fade %g, tone %g are not all in range (0 to %g per m, 0 to %g m, 1 to 5000 m, "
+            "0.2 to 1.5): no haze, no cutoff\n", from, d, c, f, t, HAZE_DENSITY_MAX, HAZE_CUTOFF_MAX);
+        from = NULL;
+    }
+    if (!atomic_exchange_explicit(&g_haze_known, 1, memory_order_acq_rel) && from) {
+        feel.haze_density = d, feel.cutoff_m = c, feel.cutoff_fade = f, feel.haze_tone = t;
+        LOG("[tides haze] density %g per m, cutoff %g m, fade %g m, tone %g (%s)\n", d, c, f, t, from);
+    }
+}
+bool tides_haze_on(void) { haze_load(); return feel.haze_density > 0 || feel.cutoff_m > 0; }
+double tides_cutoff_m(void) { haze_load(); return feel.cutoff_m; }
+// Once a frame: the camera's pitch for the haze's shader (where the horizon is on the screen). The last finished frame's
+// view matrix when the renderer has one (its third row is the way the camera looks, reversed), else the stored camera
+static void haze_frame(void) {
+    if (!tides_haze_on()) return;
+    float v[12], s = 0;
+    double eye[3], tgt[3];
+    bool ok = false;
+    if (control_camera_view(v)) s = -v[9], ok = true;
+    else if (control_cell_get(&control_cell_camera_eye, eye) && control_cell_get(&control_cell_camera_target, tgt)) {
+        double dx = tgt[0] - eye[0], dy = tgt[1] - eye[1], dz = tgt[2] - eye[2], l = sqrt(dx * dx + dy * dy + dz * dz);
+        if (l > 1e-6) s = (float)(dy / l), ok = true;
+    }
+    if (!ok || !isfinite(s)) return;
+    s = s > 0.999f ? 0.999f : s < -0.999f ? -0.999f : s;
+    float c = sqrtf(1.0f - s * s);
+    uint32_t sb, cb; memcpy(&sb, &s, 4); memcpy(&cb, &c, 4);
+    atomic_store_explicit(&g_cam_sin_bits, sb, memory_order_relaxed); atomic_store_explicit(&g_cam_cos_bits, cb, memory_order_relaxed);
+}
+
 static double ride_rest_now(void) { return isfinite(feel.ride_rest) ? feel.ride_rest : tides_sea_level() + RIDE_REST_OVER; }
 
 // ---- state
@@ -263,7 +334,7 @@ static uint64_t pins;
 static _Atomic bool helm_paused;        // at the helm, but the game is not in play (a menu, an event, a dialogue): no steering
 
 // ---- for our shaders (tides_shader_block): two copies, the reader takes the one last finished
-static float g_block[2][24];
+static float g_block[2][24];           // (floats 0..20 are the boat's; the rest is filled as it is read: the haze, below)
 static _Atomic int g_block_cur;
 static _Atomic uint32_t g_clock_bits;  // the sea's wave clock as last noted by the renderer (float bits)
 #define TRAIL_EVERY 0.5                // s of game time between two samples of the wake's path
@@ -280,8 +351,14 @@ void tides_note_clock(float clock) {
 static float clock_now(void) {
     uint32_t b = atomic_load_explicit(&g_clock_bits, memory_order_relaxed); float c; memcpy(&c, &b, 4); return c;
 }
-void tides_shader_block(float out[24]) {
-    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 24 * sizeof(float));
+void tides_shader_block(float out[32]) {
+    memcpy(out, g_block[atomic_load_explicit(&g_block_cur, memory_order_acquire)], 21 * sizeof(float));
+    haze_load();
+    uint32_t sb = atomic_load_explicit(&g_cam_sin_bits, memory_order_relaxed), cb = atomic_load_explicit(&g_cam_cos_bits, memory_order_relaxed);
+    out[21] = (float)feel.haze_density, out[22] = (float)feel.cutoff_m;
+    out[23] = out[24] = out[25] = out[26] = out[27] = 0;   // (the renderer's: tides_boat.h)
+    memcpy(&out[28], &sb, 4); memcpy(&out[29], &cb, 4);
+    out[30] = (float)feel.cutoff_fade, out[31] = (float)feel.haze_tone;
 }
 static void publish(const float b[24]) {
     int n = 1 - atomic_load_explicit(&g_block_cur, memory_order_relaxed);
@@ -430,6 +507,7 @@ RT_ON_RESET(tides_boat_reset) {
     memset(&prompt, 0, sizeof prompt);
     atomic_store(&helm, false);
     atomic_store(&g_sea_known, 0);   // (the next session's mods may name another sea: read again)
+    atomic_store(&g_haze_known, 0);
 }
 
 // A critically damped spring towards target (time: about 95 % of a change after 2.4 x time)
@@ -583,7 +661,6 @@ void tides_boat_step(uint64_t world, float ratio) {
         double wr = wind_now_deg() * 0.017453292519943295;  // (the wind: the way it blows, its speed, and the sail's height)
         b[16] = (float)sin(wr), b[17] = (float)cos(wr), b[18] = (float)feel.wind_speed, b[19] = (float)g_sail;
         b[20] = (float)g_fill;
-        b[21] = (float)feel.haze_density, b[22] = (float)feel.cutoff_m;  // (G08: read by no shader yet)
         publish(b);
     }
 
@@ -1210,6 +1287,7 @@ void tides_boat_frame(void) {
     prompt_frame();
     world_wind();
     sound_frame();
+    haze_frame();
     if (g_camhold_on) { uint64_t e = control_cell_addr(&control_cell_camera_eye); if (e) control_mem_poke(e + g_camhold_off, &g_camhold_v, 4); }
     for (int i = 0; i < g_nhold; i++) control_mem_poke(g_hold[i].addr, &g_hold[i].v, 4);
     double l[3], p[3];
@@ -1248,7 +1326,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_lag), K(fov_kick), K(fov_fill), K(fov_time), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow), K(face_bow), K(haze_density), K(cutoff_m),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow), K(face_bow), K(haze_density), K(cutoff_m), K(cutoff_fade), K(haze_tone),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -1269,7 +1347,7 @@ uint64_t tides_pick(float pos[3]) {
     if (!u) return 0;
     if (plat_now_ns() > u) { atomic_store(&g_pick_until, 0); return 0; }
     if (g_pick_use_at) { pos[0] = g_pick_at[0], pos[1] = g_pick_at[1], pos[2] = g_pick_at[2]; return u; }
-    float b[24];
+    float b[32];
     tides_shader_block(b);
     if (b[3] < 0.5f) return 0;
     pos[0] = b[0], pos[1] = b[1], pos[2] = b[2];
@@ -1575,7 +1653,7 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     pthread_mutex_unlock(&lock);
 }
 
-// `get` / `set haze_density | cutoff_m` (runtime/control_settings.c asks here first): the feel keys of the same names
+// `get` / `set sea_level | haze_density | cutoff_m | cutoff_fade_m | haze_tone` (runtime/control_settings.c asks here first)
 bool tides_setting(const char *key, const char *value, double *out) {
     if (!strcmp(key, "sea_level")) {   // (the one sea level, above: from -1000 to 10000 m)
         if (value) {
@@ -1586,11 +1664,15 @@ bool tides_setting(const char *key, const char *value, double *out) {
         *out = tides_sea_level();
         return true;
     }
-    if (strcmp(key, "haze_density") && strcmp(key, "cutoff_m")) return false;
-    double *p = !strcmp(key, "haze_density") ? &feel.haze_density : &feel.cutoff_m;
+    if (strcmp(key, "haze_density") && strcmp(key, "cutoff_m") && strcmp(key, "cutoff_fade_m") && strcmp(key, "haze_tone")) return false;
+    double *p = !strcmp(key, "haze_density") ? &feel.haze_density : !strcmp(key, "cutoff_m") ? &feel.cutoff_m
+              : !strcmp(key, "cutoff_fade_m") ? &feel.cutoff_fade : &feel.haze_tone;
+    haze_load();   // (the mod's values first: a `set` then holds over them)
     if (value) {
         char *end; double v = strtod(value, &end);
-        if (end == value || *end || !isfinite(v) || v < 0 || v > 1e6) return false;
+        if (end == value || *end || !isfinite(v)) return false;
+        if (!haze_values_ok(p == &feel.haze_density ? v : 0, p == &feel.cutoff_m ? v : 0, p == &feel.cutoff_fade ? v : 200,
+                            p == &feel.haze_tone ? v : 1)) return false;
         pthread_mutex_lock(&lock); *p = v; pthread_mutex_unlock(&lock);
     }
     *out = *p;

@@ -29,17 +29,25 @@ typedef struct {
 bool tides_boat_state(TidesBoatState *out);
 void tides_boat_sail_set(double sail);  // 0..1
 
-// For our own shaders (Tides water W4; the renderer appends these 24 floats to the per-draw tint at binding 19, so a
-// swapped shader declaring `vec4 ltint[8]` reads them as ltint[2..7]; translated shaders declare [2] and never see them):
-//   [0..2] the boat's body centre (x, y, z), [3] 1 when the boat is found (0: the rest is meaningless)
+// For our own shaders (Tides water W4; the renderer appends these 32 floats to the per-draw tint at binding 19, so a
+// shader of ours declaring `vec4 ltint[10]` reads them as ltint[2..9]; one declaring [8] reads the first 24; translated
+// shaders declare [2] and never see them):
+//   [0..2] the boat's body centre (x, y, z), [3] 1 when the boat is found (0: floats 0..20 are meaningless)
 //   [4..5] the bow's level direction (x, z), [6] the speed along the bow (m/s), [7] the sea's wave clock (see below)
 //   [8..15] where the body centre was about 1.5, 3, 4.5 and 6 s before (x, z pairs: the wake's path)
 //   [16..17] the way the wind blows (level, unit x, z), [18] its speed (m/s), [19] the sail's height (0 down .. 1 up)
-//   [20] the wind catch (BFS 4): 1 when the sail fills from slow, falling to 0 over feel.fill_time;
-//   [21] the sea haze's density (1/m), [22] the islands' draw-distance cutoff (m): the gates' G08 keys, both 0 = none and
-//   read by no shader yet; [23] spare
+//   [20] the wind catch (BFS 4): 1 when the sail fills from slow, falling to 0 over feel.fill_time
+// The sea haze and the far cutoff (G08; valid with or without the boat; all 0 = none):
+//   [21] the haze's density (1/m), [22] the cutoff (m from the camera), [30] the fade before the cutoff (m),
+//   [31] the haze's tone (its colour as a share of the low sky's)
+//   [28..29] the sine and cosine of the camera's pitch (positive: looking up)
+//   and, filled by the renderer (this function leaves them 0): [23] 1 when the game's own distance blur is kept,
+//   [24..25] the view depth in metres of the scene's linear depth d: d x [24] + [25], [26..27] the tangents of half the
+//   view's width and height (the second negative where the picture's rows run downward)
 // Safe from any thread (the renderer calls it per draw); a copy, never torn worse than one step old.
-void tides_shader_block(float out[24]);
+void tides_shader_block(float out[32]);
+bool tides_haze_on(void);       // a haze density or a cutoff is set
+double tides_cutoff_m(void);    // the cutoff (m; 0: none), for the game's own draw distances (draw_distance.c)
 // The sea's wave clock: cb4[37][0] of a draw whose swapped vertex shader carries the comment "tides:clock" (the water
 // vertex shaders that move the swell read their time there), noted by the renderer as it draws.
 void tides_note_clock(float clock);
@@ -135,6 +143,6 @@ double tides_swell_at(double x, double z, bool *have);          // (tides_boat.c
 // sea_level <m>` while playing; 245 without any of them. The boat's rest height, the swimmer's swell and `boat eyewater`
 // stand on it. Safe from any thread.
 double tides_sea_level(void);
-// `get` / `set` of the Tides keys sea_level (above), haze_density and cutoff_m (G08; keys and plumbing only so far, tides_boat.c Feel):
+// `get` / `set` of the Tides keys sea_level (above), haze_density, cutoff_m, cutoff_fade_m and haze_tone (G08; tides_boat.c Feel):
 // false when key is not one of them, or value (NULL: read) is not a number from 0 up; *out: the value now
 bool tides_setting(const char *key, const char *value, double *out);

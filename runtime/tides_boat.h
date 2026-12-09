@@ -131,6 +131,10 @@ bool tides_waterh_want(void);            // (tides_boat.c) a capture window is o
 void tides_waterh_query(double x, double z, TidesWaterH *out);  // (the renderer)
 int tides_waterh_dump(int index, char *buf, size_t size);       // (debugging) draw `index`'s constants and textures; the count
 double tides_swell_at(double x, double z, bool *have);          // (tides_boat.c) the swell's height there now (m over still)
-// `get` / `set` of the Tides keys haze_density and cutoff_m (G08; keys and plumbing only so far, tides_boat.c Feel):
+// The sea's level (m): the mod's romfs/Tides/SeaLevel.txt (one number), SAVAGEWIND_TIDES_SEA_LEVEL over it, `set
+// sea_level <m>` while playing; 245 without any of them. The boat's rest height, the swimmer's swell and `boat eyewater`
+// stand on it. Safe from any thread.
+double tides_sea_level(void);
+// `get` / `set` of the Tides keys sea_level (above), haze_density and cutoff_m (G08; keys and plumbing only so far, tides_boat.c Feel):
 // false when key is not one of them, or value (NULL: read) is not a number from 0 up; *out: the value now
 bool tides_setting(const char *key, const char *value, double *out);

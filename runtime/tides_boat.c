@@ -46,6 +46,7 @@
 #include "framepace.h"
 #include "game_sites.h"
 #include "hle.h"
+#include "mods.h"
 #include "pc_cursor.h"
 #include "rt.h"
 #include "tides_boat.h"
@@ -113,7 +114,9 @@ typedef struct {
                           // full sail, never jittery"; two slow waves, 0.9 and 1.7 Hz, scaled by the speed squared)
     // riding the swell (BOAT_FEEL_SPEC, 5 Dec items 1 and 5): with a wave set loaded (SAVAGEWIND_TIDES_WAVES)
     double ride;          // 0: the game's buoyancy alone (as before), 1: the body follows the waves the screen shows
-    double ride_rest;     // m: the body centre's height at rest on still water (measured: 245.008)
+    double ride_rest;     // m: the body centre's height at rest on still water. Not a number (the default): the sea's
+                          // level + RIDE_REST_OVER (measured at the 245 m sea: 245.008); `boat ride_rest <m>` sets it
+                          // outright, `boat ride_rest auto` gives it back to the sea's level (ride_rest_now)
     double ride_sink;     // m: sit the boat this much deeper than ride_rest (the Director: "about 8 inches deeper")
     double ride_time_y;   // s: the height follows the water with this time (lag)
     double ride_time_r;   // s: roll and pitch follow the water's tilt with this time
@@ -144,8 +147,8 @@ typedef struct {
     double fill_surge;    // share of top speed added to what the stick asks, times the pulse squared (capped at 1.1 x)
     double fill_kick;     // m/s2: the speed's rate at the moment the sail fills (the spring starts at rest otherwise: no punch)
     double swim;          // 1: Link swimming in the sea rides the shaders' swell (BFS 6, the renderer lifts him), 0: off
-    double swim_lo, swim_top; // m below and above the sea's level (245) his position may be to count as swimming (the
-                              // game keeps a swimmer's at about 244.98, MEASURED)
+    double swim_lo, swim_top; // m below and above the sea's level (tides_sea_level) his position may be to count as swimming (the
+                              // game keeps a swimmer's about 0.02 m under it, MEASURED at the 245 m sea)
     double swim_tilt;     // share of the swell's slope he tilts with
     double snd_wind;      // the wind rush's level (0: off; BFS 7, runtime/tides_sound.c: BotW's own field wind)
     double snd_sail;      // the sail's flaps and creaks' level (0: off; the sail raft's own sounds)
@@ -179,11 +182,58 @@ static Feel feel = {
     .slip_time = 0.25, .level_time = 0.6, .blocked_slack = 2.0,
     .deck_x = 1.95, .deck_z = 0.80, .deck_up = 2.0, .deck_down = 0.15,
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .fov_kick = 6.0, .fov_fill = 2.0, .fov_time = 0.8, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
-    .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
+    .ride = 1.0, .ride_rest = NAN, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .prompt_deck = 0.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
     .seat = 1.0, .seat_x = -1.00, .seat_y = 0.57, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
     .face_bow = 3.0,
 };
+
+// ---- the sea's level (m): ONE number for everything here that stands on the sea (the boat's rest height, the swimmer's
+// swell, `boat eyewater`). The mod names it in romfs/Tides/SeaLevel.txt (one number, e.g. 93.72: the build's own sea);
+// SAVAGEWIND_TIDES_SEA_LEVEL overrides; `set sea_level <m>` changes it while playing (`get sea_level`). Without a file
+// it is 245 (D-206: the sea of the first playtest's overlays, which carry no file and behave as before). Read once, at
+// the first use after the mods are known, and again after a reset. The sea the screen shows is the mod's own water data,
+// not this number: our sea shaders add their swell to the game's water height and hold no level of their own.
+#define SEA_LEVEL_DEFAULT 245.0
+#define SEA_LEVEL_MIN (-1000.0)
+#define SEA_LEVEL_MAX 10000.0
+#define RIDE_REST_OVER 0.008          // m: the raft's body centre over the still sea at rest (MEASURED: 245.008 at 245)
+static _Atomic uint64_t g_sea_bits;   // the level as a double's bits
+static _Atomic int g_sea_known;       // 0: not read yet
+double tides_sea_level(void) {
+    double v;
+    if (!atomic_load_explicit(&g_sea_known, memory_order_acquire)) {
+        char host[1024];
+        const char *e = getenv("SAVAGEWIND_TIDES_SEA_LEVEL"), *from = "the default";
+        bool got = false;
+        v = SEA_LEVEL_DEFAULT;
+        if (e && *e) { char *end; v = strtod(e, &end); got = end != e; from = "SAVAGEWIND_TIDES_SEA_LEVEL"; }
+        else if (mods_find_file("", "Tides/SeaLevel.txt", host, sizeof host, NULL, 0)) {
+            FILE *f = fopen(host, "r");
+            got = f && fscanf(f, "%lf", &v) == 1;
+            if (f) fclose(f);
+            from = "the mod's Tides/SeaLevel.txt";
+        } else got = true;
+        if (!got || !(v >= SEA_LEVEL_MIN && v <= SEA_LEVEL_MAX)) {
+            LOG("[boat] sea level: %s holds no level from %g to %g m: %g m is used\n", from, SEA_LEVEL_MIN, SEA_LEVEL_MAX, SEA_LEVEL_DEFAULT);
+            v = SEA_LEVEL_DEFAULT;
+        }
+        uint64_t b; memcpy(&b, &v, 8);
+        atomic_store_explicit(&g_sea_bits, b, memory_order_relaxed);   // (two threads may get here at once: the same number)
+        if (!atomic_exchange_explicit(&g_sea_known, 1, memory_order_release)) LOG("[boat] sea level: %g m (%s)\n", v, from);
+        return v;
+    }
+    uint64_t b = atomic_load_explicit(&g_sea_bits, memory_order_relaxed);
+    memcpy(&v, &b, 8);
+    return v;
+}
+static void sea_level_set(double v) {
+    uint64_t b; memcpy(&b, &v, 8);
+    atomic_store_explicit(&g_sea_bits, b, memory_order_relaxed);
+    atomic_store_explicit(&g_sea_known, 1, memory_order_release);
+}
+
+static double ride_rest_now(void) { return isfinite(feel.ride_rest) ? feel.ride_rest : tides_sea_level() + RIDE_REST_OVER; }
 
 // ---- state
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // guards everything below that is not atomic
@@ -379,6 +429,7 @@ RT_ON_RESET(tides_boat_reset) {
     pthread_mutex_unlock(&lock);
     memset(&prompt, 0, sizeof prompt);
     atomic_store(&helm, false);
+    atomic_store(&g_sea_known, 0);   // (the next session's mods may name another sea: read again)
 }
 
 // A critically damped spring towards target (time: about 95 % of a change after 2.4 x time)
@@ -546,7 +597,7 @@ void tides_boat_step(uint64_t world, float ratio) {
         double s_x, s_z, s_x2, s_z2, eps = 0.05;
         double h = hull_water(pos[0], pos[2], bx, bz, wt, &s_x, &s_z);
         double h2 = hull_water(pos[0] + lv[0] * eps, pos[2] + lv[2] * eps, bx, bz, wt + eps, &s_x2, &s_z2);
-        double y_t = feel.ride_rest - feel.ride_sink + h * feel.ride;
+        double y_t = ride_rest_now() - feel.ride_sink + h * feel.ride;
         double err = y_t - pos[1];
         if (feel.ride_i_time > 0) g_ride_i = fmax(-2.0, fmin(2.0, g_ride_i + err / feel.ride_i_time * dt / fmax(feel.ride_time_y, 0.02)));
         else g_ride_i = 0;
@@ -1009,7 +1060,7 @@ static void swim_frame(double dt) {
     bool ok = t >= 0 && feel.swim > 0.5 && control_cell_get(&control_cell_player_pos, p);
     double l[3], q[3];
     bool deck = link_local(l, q) && by_deck(l);   // (on the boat's deck he is not swimming, even with it low in a trough)
-    bool in = ok && !deck && !atomic_load_explicit(&helm, memory_order_relaxed) && p[1] < 245.0 + feel.swim_top && p[1] > 245.0 - feel.swim_lo &&
+    bool in = ok && !deck && !atomic_load_explicit(&helm, memory_order_relaxed) && p[1] < tides_sea_level() + feel.swim_top && p[1] > tides_sea_level() - feel.swim_lo &&
               depth_k(p[0], p[2]) > 0.15;
     g_swim_now = in;
     g_swim_w = in ? fmin(1.0, g_swim_w + dt / 0.25) : fmax(0.0, g_swim_w - dt / 0.25);
@@ -1325,8 +1376,8 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     if (argc == 2 && !strcmp(argv[1], "eyewater")) {  // (testing: the camera's eye against the shaders' water under it)
         double e[3], t = wave_time();
         if (!control_cell_get(&control_cell_camera_eye, e) || t < 0) { control_fail(r, "no camera or no wave set"); return; }
-        double w = 245.0 + wave_h(e[0], e[2], t);  // (the sea's level, D-206, plus the swell the shaders draw there)
-        control_field_num(r, "eye_y", e[1]); control_field_num(r, "water_y", w); control_field_num(r, "above", e[1] - w);
+        double w = tides_sea_level() + wave_h(e[0], e[2], t);  // (the sea's level, plus the swell the shaders draw there)
+        control_field_num(r, "eye_y", e[1]); control_field_num(r, "water_y", w); control_field_num(r, "sea_level", tides_sea_level()); control_field_num(r, "above", e[1] - w);
         return;
     }
     if ((argc == 4 || argc == 3) && !strcmp(argv[1], "camhold")) {  // (debugging: a float held at eye + offset every frame; "off")
@@ -1436,7 +1487,8 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         while (i < n && strcmp(feel_keys[i].name, key)) i++;
         char *end;
         double v = strtod(val, &end);
-        if (i == n || end == val || *end || !isfinite(v)) { control_fail(r, "Usage: boat <name> <number> (boat feel lists the names)"); return; }
+        if (i < n && !strcmp(key, "ride_rest") && !strcmp(val, "auto")) v = NAN, end = (char *)val + 4;  // (back to the sea's level)
+        else if (i == n || end == val || *end || !isfinite(v)) { control_fail(r, "Usage: boat <name> <number> (boat feel lists the names)"); return; }
         pthread_mutex_lock(&lock);
         if (!strcmp(key, "sail")) g_sail = v < 0 ? 0 : v > 1 ? 1 : v;
         else *(double *)((char *)&feel + feel_keys[i].off) = v;
@@ -1447,7 +1499,10 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
         pthread_mutex_unlock(&lock);
     } else if (argc == 2 && !strcmp(argv[1], "feel")) {
         for (size_t i = 0; i < sizeof feel_keys / sizeof *feel_keys; i++)
-            control_field_num(r, feel_keys[i].name, !strcmp(feel_keys[i].name, "sail") ? g_sail : *(double *)((char *)&feel + feel_keys[i].off));
+            control_field_num(r, feel_keys[i].name, !strcmp(feel_keys[i].name, "sail") ? g_sail : !strcmp(feel_keys[i].name, "ride_rest") ? ride_rest_now() :
+                              *(double *)((char *)&feel + feel_keys[i].off));
+        control_field_bool(r, "ride_rest_auto", !isfinite(feel.ride_rest));   // (true: the sea's level + 0.008, not set outright)
+        control_field_num(r, "sea_level", tides_sea_level());
         return;
     } else if (argc != 1) {
         control_fail(r, "Usage: boat [helm on|off | <name> <number> | feel | stats reset]");
@@ -1522,6 +1577,15 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
 
 // `get` / `set haze_density | cutoff_m` (runtime/control_settings.c asks here first): the feel keys of the same names
 bool tides_setting(const char *key, const char *value, double *out) {
+    if (!strcmp(key, "sea_level")) {   // (the one sea level, above: from -1000 to 10000 m)
+        if (value) {
+            char *end; double v = strtod(value, &end);
+            if (end == value || *end || !(v >= SEA_LEVEL_MIN && v <= SEA_LEVEL_MAX)) return false;
+            sea_level_set(v);
+        }
+        *out = tides_sea_level();
+        return true;
+    }
     if (strcmp(key, "haze_density") && strcmp(key, "cutoff_m")) return false;
     double *p = !strcmp(key, "haze_density") ? &feel.haze_density : &feel.cutoff_m;
     if (value) {

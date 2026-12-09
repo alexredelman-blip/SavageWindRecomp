@@ -138,6 +138,7 @@ static void cmd_get(int argc, char **argv, ControlReply *r) {
         for (size_t i = 0; i < sizeof settings / sizeof *settings; i++) emit(&settings[i], r);
         window_size_reply(r);
         {   double tv;  // (Tides G08)
+            if (tides_setting("sea_level", NULL, &tv)) control_field_num(r, "sea_level", tv);
             if (tides_setting("haze_density", NULL, &tv)) control_field_num(r, "haze_density", tv);
             if (tides_setting("cutoff_m", NULL, &tv)) control_field_num(r, "cutoff_m", tv);
         }
@@ -165,6 +166,13 @@ static void cmd_set(int argc, char **argv, ControlReply *r) {
         g_settings.window_w = w; g_settings.window_h = h;
         menu_request_window_apply();
         window_size_reply(r);
+        control_field_str(r, "applied", "live");
+        return;
+    }
+    if (!strcmp(argv[1], "sea_level")) {  // (Tides: the one sea level, runtime/tides_boat.c)
+        double tv;
+        if (!tides_setting(argv[1], argv[2], &tv)) { control_fail(r, "sea_level must be a number of metres from -1000 to 10000"); return; }
+        control_field_num(r, argv[1], tv);
         control_field_str(r, "applied", "live");
         return;
     }

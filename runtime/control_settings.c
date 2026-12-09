@@ -1,6 +1,7 @@
 // Control settings use the same field updates as ui/game_options.mm. Window changes are queued to the
 // window loop; Vulkan notices VSync/HDR changes at frame begin and recreates its swapchain there.
 #include "control.h"
+#include "tides_world.h"
 #include "settings.h"
 #include "language.h"
 #include "nvn/output_scale.h"
@@ -127,6 +128,7 @@ static void cmd_get(int argc, char **argv, ControlReply *r) {
     if (argc > 2) { control_fail(r, "Usage: get [key]"); return; }
     if (argc == 2) {
         if (!strcmp(argv[1], "window_size")) { window_size_reply(r); return; }
+        if (!strcmp(argv[1], "map_scale")) { control_field_num(r, "map_scale", tides_world_map_scale()); return; }  // (Tides: world growth)
         const Setting *s = find(argv[1]);
         if (!s) control_fail(r, "Unknown setting: %s", argv[1]);
         else emit(s, r);

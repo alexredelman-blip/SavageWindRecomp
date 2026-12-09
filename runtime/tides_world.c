@@ -15,6 +15,7 @@
 #include "control.h"
 #include "control_mem.h"
 #include "cpu.h"
+#include "game_sites.h"
 #include "hle.h"
 #include "mods.h"
 #include "rt.h"
@@ -396,6 +397,42 @@ int rt_tides_world_old_grid(uint64_t pos) {
 // ---- Hero's Path: is this point recorded (inside the old grid only: the track's packing holds no more)
 int rt_tides_world_track(float x, float z) { return x > -5000.0f && x < 5000.0f && z > -4000.0f && z < 4000.0f; }
 
+// ---- The map screen (AppMap, also the HUD's minimap) draws the grown world scaled about the origin (the contract's
+// world_to_map: map = world * MAP_SCALE), so 16 x 12 km fits the game's own 12 x 10 km of map pictures. The game keeps
+// ONE scale from world to map units in the map's data object (+0x8b0 / +0x8b4: 2 map units a metre; a picture is 2000
+// units) and uses it for everything it places or picks from a world position, both ways; the pictures themselves are
+// laid out in map units and do not move. So the transform is that scale times MAP_SCALE. The mod turns it on with
+// romfs/Tides/MapScale.txt (one number, e.g. 0.75); SAVAGEWIND_TIDES_MAP_SCALE overrides (1 = off). Vanilla: 1.
+#define MAP_UNITS_PER_METRE 2.0f
+static float s_map_scale;  // 0: not read yet
+
+float tides_world_map_scale(void) {
+    if (s_map_scale == 0) {
+        float k = 1;
+        char host[1024];
+        const char *e = getenv("SAVAGEWIND_TIDES_MAP_SCALE");
+        if (e && *e) k = (float)atof(e);
+        else if (mods_find_file("", "Tides/MapScale.txt", host, sizeof host, NULL, 0)) {
+            FILE *f = fopen(host, "r");
+            if (!f || fscanf(f, "%f", &k) != 1) k = 1;
+            if (f) fclose(f);
+        }
+        if (!(k >= 0.25f && k <= 1.0f)) k = 1;
+        s_map_scale = k;
+        if (k != 1) LOG("[tides world] map screen: the world drawn at %g of its size (map = world * %g)" "\n", k, k);
+    }
+    return s_map_scale;
+}
+
+// The map's data object, each time the game is about to use its scale
+void rt_tides_world_map(uint64_t d) {
+    float k = tides_world_map_scale(), want = MAP_UNITS_PER_METRE * k;
+    if (k == 1 || !d) return;
+    volatile float *s = (volatile float *)(uintptr_t)(d + 0x8b0);
+    if (s[0] == MAP_UNITS_PER_METRE) s[0] = want;
+    if (s[1] == MAP_UNITS_PER_METRE) s[1] = want;
+}
+
 // ---- the `world` command (developer mode): what the grown world's streams are doing, for the proofs
 static uint64_t s_worlds[4];
 
@@ -413,6 +450,7 @@ RT_ON_RESET(tides_world_reset) {
     memset(s_beco, 0, sizeof s_beco);
     memset(s_worlds, 0, sizeof s_worlds);
     s_tree_rec_done = s_tree_cap_done = 0;
+    s_map_scale = 0;
 }
 
 static bool peek(uint64_t a, void *v, size_t n) { return control_mem_peek(a, v, n); }
@@ -515,10 +553,49 @@ static void cmd_area(int argc, char **argv, ControlReply *r) {
     }
 }
 
+// world map [scale <f>]: the map screen's data object (AppMap, screen 0x2a): its view, its world-to-map scale, its
+// cursor; `scale` multiplies the scale once (an experiment)
+static void cmd_map(int argc, char **argv, ControlReply *r) {
+    uint64_t mgr = 0, arr = 0, screen = 0, map = 0, d = 0;
+    uint32_t n = 0;
+    if (!g_site.screen_mgr || !peek(g_site.screen_mgr, &mgr, 8) || !peek(mgr + 0x28, &n, 4) || n <= 0x2a || !peek(mgr + 0x30, &arr, 8) ||
+        !peek(arr + 8 * 0x2a, &screen, 8) || !peek(screen + 0x3628, &map, 8) || !peek(map + 0x8d8, &d, 8) || !d) {
+        control_fail(r, "no map screen");
+        return;
+    }
+    char val[200];
+    snprintf(val, sizeof val, "0x%llx", (unsigned long long)d);
+    control_field_str(r, "data", val);
+    float f[24] = {0}, cur[2] = {0}, lim[4] = {0};
+    peek(d + 0x860, f, sizeof f); peek(d + 0x3868, cur, 8); peek(d + 0x6d0, lim, 16);
+    if (argc >= 5 && !strcmp(argv[2], "centre")) {   // (the view centred on a world place: as the mouse pan does it)
+        float cx = -(float)atof(argv[3]) * f[20], cy = (float)atof(argv[4]) * f[21];
+        *(volatile float *)(uintptr_t)(d + 0x880) = cx; *(volatile float *)(uintptr_t)(d + 0x884) = cy;
+        *(volatile float *)(uintptr_t)(d + 0x890) = cx; *(volatile float *)(uintptr_t)(d + 0x894) = cy;
+        *(volatile float *)(uintptr_t)(d + 0x870) = cx * f[6]; *(volatile float *)(uintptr_t)(d + 0x874) = cy * f[6];
+        peek(d + 0x860, f, sizeof f);
+    }
+    if (argc >= 4 && !strcmp(argv[2], "scale")) {
+        float k = (float)atof(argv[3]);
+        *(volatile float *)(uintptr_t)(d + 0x8b0) = f[20] * k; *(volatile float *)(uintptr_t)(d + 0x8b4) = f[21] * k;
+        peek(d + 0x860, f, sizeof f);
+    }
+    snprintf(val, sizeof val, "%g %g", f[4], f[5]); control_field_str(r, "translate", val);
+    control_field_num(r, "zoom", f[6]);
+    snprintf(val, sizeof val, "%g %g", f[20], f[21]); control_field_str(r, "scale", val);
+    snprintf(val, sizeof val, "%g %g", cur[0], cur[1]); control_field_str(r, "cursor", val);
+    if (f[20] > 0 && f[21] > 0) { snprintf(val, sizeof val, "%.2f %.2f", cur[0] / f[20], -cur[1] / f[21]); control_field_str(r, "cursor_world", val); }
+    snprintf(val, sizeof val, "%g %g %g %g", lim[0], lim[1], lim[2], lim[3]); control_field_str(r, "limits_6d0", val);
+    char *o = val; o[0] = 0;
+    for (int i = 0; i < 24 && o - val < 180; i++) o += snprintf(o, (size_t)(val + sizeof val - o), "%g ", f[i]);
+    control_field_str(r, "f860", val);
+}
+
 static void cmd_world(int argc, char **argv, ControlReply *r) {
     if (argc >= 2 && !strcmp(argv[1], "units")) { cmd_units(argc >= 3 ? atoi(argv[2]) : 1, r); return; }
     if (argc >= 6 && !strcmp(argv[1], "bodies")) { cmd_bodies(argc, argv, r); return; }
     if (argc >= 2 && !strcmp(argv[1], "area")) { cmd_area(argc, argv, r); return; }
+    if (argc >= 2 && !strcmp(argv[1], "map")) { cmd_map(argc, argv, r); return; }
     control_field_str(r, "frame", "x -8000..8000, z -6000..6000: 16 x 12 sections (X Y Z A..J K L M, rows -1..10)");
     control_field_int(r, "map_unit_manager", (int64_t)s_map_mgr);
     for (int i = 0; i < 4 && s_worlds[i]; i++) {

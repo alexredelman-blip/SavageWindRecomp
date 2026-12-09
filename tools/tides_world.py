@@ -400,6 +400,15 @@ PATCHES = {
     0x70013cc6a4: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),    # add x9, x9, #0xe9c
     0x70013cc84c: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),
     0x70013cca6c: raw(0x913a718c, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[12] = rt_tides_world_tree_cap(); }'),  # add x12, x12, #0xe9c
+    # ---- the map screen draws the grown world scaled (runtime/tides_world.c): its one world-to-map scale, set before
+    # the game uses it (the view's limits, the cursor from a world place, the view's centre)
+    0x7000d88bac: raw(0xbd48b260, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[19]); c->v[0] = (__uint128_t)LD32(c->x[19] + 0x8b0); }'),   # ldr s0, [x19, #0x8b0]
+    0x7000d8c870: raw(0xbd48b001, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[0]); c->v[1] = (__uint128_t)LD32(c->x[0] + 0x8b0); }'),   # ldr s1, [x0, #0x8b0]
+    0x7000d8ca30: raw(0xbd48b260, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[19]); c->v[0] = (__uint128_t)LD32(c->x[19] + 0x8b0); }'),   # ldr s0, [x19, #0x8b0]
+    0x7000d8bd98: raw(0xbd48b001, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[0]); c->v[1] = (__uint128_t)LD32(c->x[0] + 0x8b0); }'),   # ldr s1, [x0, #0x8b0]
+    0x7000d8be80: raw(0xbd48b000, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[0]); c->v[0] = (__uint128_t)LD32(c->x[0] + 0x8b0); }'),   # ldr s0, [x0, #0x8b0]
+    0x7000d8c1cc: raw(0xbd48b002, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[0]); c->v[2] = (__uint128_t)LD32(c->x[0] + 0x8b0); }'),   # ldr s2, [x0, #0x8b0]
+    0x7000d74860: raw(0xbd48b002, '{ extern void rt_tides_world_map(uint64_t); rt_tides_world_map(c->x[0]); c->v[2] = (__uint128_t)LD32(c->x[0] + 0x8b0); }'),   # ldr s2, [x0, #0x8b0]
     # ---- the map screen's pin: a place inside the world
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),

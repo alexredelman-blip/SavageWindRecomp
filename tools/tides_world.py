@@ -340,15 +340,19 @@ PATCHES = {
                                   'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),   # stp x29, x30, [sp, #-0x30]!
     0x7000e746c0: raw(0xa9bd7bfd, '{ extern int rt_tides_world_track(float, float); if (!rt_tides_world_track(rt_vf32(c, 0), rt_vf32(c, 1))) return; '
                                   'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),
-    # ---- TeraTree (the sections' trees outside the units): the tree manager's slots are a fixed 10 x 8 sections of 16
-    # cells; a tree past the old grid has no slot (the game crashed adding one, 8 Dec run r3) and is left out. NOT
-    # DONE: growing that manager (0x700122c8f8.., slots by 0x700122cc68) and the tree lists (0x70013c7580..)
-    # (the count pass before it, which also registers the tree with the tree lists: the same rule, or the counts and the
-    # trees disagree: that was the GPU running out of memory, runs r5 and t1)
-    0x700122c3c8: raw(0xfc1a0fe8, '{ extern int rt_tides_world_old_grid(uint64_t); if (!rt_tides_world_old_grid(c->x[2])) '
-                                  '{ c->x[0] = 0; return; } uint64_t ea = c->sp - 0x60; ST64(ea, (uint64_t)c->v[8]); c->sp = ea; }'),   # str d8, [sp, #-0x60]!
-    0x700122c8f8: raw(0xd10243ff, '{ extern int rt_tides_world_old_grid(uint64_t); if (!rt_tides_world_old_grid(c->x[2])) '
-                                  '{ c->x[0] = 0xffffffffu; return; } c->sp -= 0x90; }'),          # sub sp, sp, #0x90
+    # ---- TeraTree (the sections' trees outside the units), the tree manager: a tree's cell is (column + 5, row index
+    # + 4, one of 16 cells of 250 m) in bytes, its slot row * 160 + column * 16 + cell of 1280 (or row * 10 + column
+    # of 80 in the coarse mode) -> column + 8 (0..15), row + 6 (0..11), row * 256 + column * 16 + cell of 3072
+    # (row * 16 + column of 192)
+    0x700122cca8: addi(5, OX + 5), 0x700122ccd8: addi(4, OZ + 4),
+    0x700122b10c: cmp(9, W - 1), 0x700122b1ec: cmp(9, W - 1), 0x700122b7fc: cmp(9, W - 1), 0x700122b880: cmp(9, W - 1),
+    0x700122bf04: cmp(9, W - 1), 0x700122cddc: cmp(9, W - 1),
+    0x700122b118: cmp(7, H - 1), 0x700122b1f8: cmp(7, H - 1), 0x700122b808: cmp(7, H - 1),
+    0x700122b884: ccmp(7, H - 1), 0x700122bf0c: ccmp(7, H - 1), 0x700122cde4: ccmp(7, H - 1),
+    0x700122b8e0: movz(0xa0, W * 16), 0x700122bf40: movz(0xa0, W * 16), 0x700122c50c: movz(0xa0, W * 16), 0x700122c9f8: movz(0xa0, W * 16),
+    0x700122b910: movz(0xa, W), 0x700122bf74: movz(0xa, W), 0x700122c504: movz(0xa, W), 0x700122ca18: movz(0xa, W),
+    0x7001229d64: movz(0x500, W * H * 16), 0x700122c4d8: movz(0x500, W * H * 16), 0x700122c820: movz(0x500, W * H * 16),
+    0x7001229d04: movz(0x50, W * H), 0x700122c4dc: movz(0x50, W * H), 0x700122c81c: movz(0x50, W * H),
     # ---- the map screen's pin: a place inside the world
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),

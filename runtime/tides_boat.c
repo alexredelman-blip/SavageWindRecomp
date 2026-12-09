@@ -154,7 +154,9 @@ typedef struct {
                           // distance, so the push only flickered a few cm a frame: MEASURED, spike W3_NOTES 57)
     // Link seated at the helm (BOAT_FEEL_SPEC 5 Dec item 3; a stand-in pose made by the renderer, tides_boat.h TidesSeat)
     double seat;          // 1 on, 0 off (he stands, as before)
-    double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up)
+    double seat_x, seat_y; // m: his Waist joint's place in the body's axes (the stern sheets' top is 0.35 up, the floor
+                           // boards' 0.10: at 0.57 with the hips at 100 and the knees at 70 his soles rest on the boards,
+                           // worked out on his leg mesh against the hull's, 8 Dec)
     double seat_hip;      // degrees: the thighs swung forward from hanging (90: level)
     double seat_knee;     // degrees: the knees bent back from straight
     double seat_lean;     // degrees: his upper body leans into a turn this much at full rudder (plan AN-N01: the spine, max 18)
@@ -164,6 +166,12 @@ typedef struct {
     // screen follows the boat's heading: which of his facing fields are kept on the bow (bits: 1 his yaw, 2 his matrices;
     // 0: none, as before; face_link below)
     double face_bow;
+    // (ACCEPTANCE_GATES G08, the PERF unit) the sea haze's density and the islands' draw-distance cutoff. KEYS AND PLUMBING
+    // ONLY so far: nothing in the fork draws a haze or cuts islands off yet, so both are 0 = none (the game's own fog and
+    // draw distances alone, as before). A value set here is kept, reported (`get haze_density`, `get cutoff_m`) and handed
+    // to our own shaders (tides_shader_block [21], [22]); it changes nothing on screen until a shader reads it.
+    double haze_density;  // 1/m (0: no haze of ours)
+    double cutoff_m;      // m from the camera (0: no cutoff of ours)
 } Feel;
 static Feel feel = {
     .top_speed = 12.0, .reverse_speed = 3.0, .accel_time = 1.1, .coast_time = 2.6, .brake_time = 1.2,
@@ -173,7 +181,7 @@ static Feel feel = {
     .bow = {1, 0, 0}, .moor_damp = 0.5, .moor_pull = 2.0, .moor_max = 1.5, .pin_slack = 0.12, .helm = {-1.30, 0.40, 0.0}, .cam_follow = 1.0, .cam_lag = 0.3, .fov_kick = 6.0, .fov_fill = 2.0, .fov_time = 0.8, .cam_low = -4.0, .cam_low_time = 2.5, .cam_shake = 0.6,
     .ride = 1.0, .ride_rest = 245.008, .ride_sink = 0.0, .ride_time_y = 0.25, .ride_time_r = 0.35, .ride_span_x = 1.6,
     .ride_span_z = 0.55, .ride_tilt = 0.8, .ride_i_time = 1.5, .ride_lean = 0.5, .ride_lean_max = 4.5, .ride_lift = 2.5, .wind_deg = 60.0, .wind_speed = 5.0, .wind_world = 0.0, .wind_rune = 1.0, .wind_turn_time = 0.35, .prompt_deck = 0.0, .wind_effect = 0.35, .fill_time = 1.0, .fill_surge = 0.6, .fill_kick = 6.0, .cam_push = 0.0, .swim = 1.0, .swim_lo = 2.5, .swim_top = 0.15, .swim_tilt = 0.6, .snd_wind = 2.0, .snd_sail = 0.8, .snd_spray = 1.0,
-    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.55, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
+    .seat = 1.0, .seat_x = -1.00, .seat_y = 0.57, .seat_hip = 100.0, .seat_knee = 70.0, .seat_lean = 10.0, .seat_arm = 30.0, .seat_elbow = 40.0,
     .face_bow = 3.0,
 };
 
@@ -524,6 +532,7 @@ void tides_boat_step(uint64_t world, float ratio) {
         double wr = wind_now_deg() * 0.017453292519943295;  // (the wind: the way it blows, its speed, and the sail's height)
         b[16] = (float)sin(wr), b[17] = (float)cos(wr), b[18] = (float)feel.wind_speed, b[19] = (float)g_sail;
         b[20] = (float)g_fill;
+        b[21] = (float)feel.haze_density, b[22] = (float)feel.cutoff_m;  // (G08: read by no shader yet)
         publish(b);
     }
 
@@ -1119,7 +1128,34 @@ static void face_link(double heading_deg) {
     g_face_writes++;
 }
 
+// ---- for the acceptance gates: the renderer's capture windows (tides_boat.h), and the swell at a point
+static _Atomic uint64_t g_bones_until, g_waterh_until;
+static _Atomic uint32_t g_bones_link[3];   // his root as float bits, set once a frame while the window is open
+static void bones_link_set(void) {
+    double p[3];
+    if (!control_cell_get(&control_cell_player_pos, p)) return;
+    for (int i = 0; i < 3; i++) { float f = (float)p[i]; uint32_t b; memcpy(&b, &f, 4); atomic_store_explicit(&g_bones_link[i], b, memory_order_relaxed); }
+}
+bool tides_bones_want(float link[3]) {
+    uint64_t u = atomic_load_explicit(&g_bones_until, memory_order_relaxed);
+    if (!u || plat_now_ns() > u) return false;
+    for (int i = 0; i < 3; i++) { uint32_t b = atomic_load_explicit(&g_bones_link[i], memory_order_relaxed); memcpy(&link[i], &b, 4); }
+    return true;
+}
+bool tides_waterh_want(void) {
+    uint64_t u = atomic_load_explicit(&g_waterh_until, memory_order_relaxed);
+    return u && plat_now_ns() <= u;
+}
+double tides_swell_at(double x, double z, bool *have) {
+    double t = waves.n ? wave_time() : -1;
+    if (have) *have = t >= 0;
+    return t >= 0 ? wave_h(x, z, t) : 0.0;
+}
+
 void tides_boat_frame(void) {
+    {   uint64_t u = atomic_load_explicit(&g_bones_until, memory_order_relaxed);
+        if (u && plat_now_ns() <= u) bones_link_set();
+    }
     prompt_frame();
     world_wind();
     sound_frame();
@@ -1161,7 +1197,7 @@ static const struct { const char *name; size_t off; } feel_keys[] = {
     K(turn_full_at), K(slip_time), K(level_time), K(blocked_slack), K(deck_x), K(deck_z), K(deck_up), K(deck_down), K(pin_slack),
     K(cam_follow), K(cam_lag), K(fov_kick), K(fov_fill), K(fov_time), K(cam_low), K(cam_low_time), K(cam_shake), K(moor_damp), K(moor_pull), K(moor_max),
     K(ride), K(ride_rest), K(ride_sink), K(ride_time_y), K(ride_time_r), K(ride_span_x), K(ride_span_z), K(ride_tilt), K(ride_i_time), K(ride_lean), K(ride_lean_max), K(ride_lift),
-    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow), K(face_bow),
+    K(wind_deg), K(wind_speed), K(wind_world), K(wind_rune), K(wind_turn_time), K(prompt_deck), K(wind_effect), K(fill_time), K(fill_surge), K(fill_kick), K(cam_push), K(swim), K(swim_lo), K(swim_top), K(swim_tilt), K(snd_wind), K(snd_sail), K(snd_spray), K(seat), K(seat_x), K(seat_y), K(seat_hip), K(seat_knee), K(seat_lean), K(seat_arm), K(seat_elbow), K(face_bow), K(haze_density), K(cutoff_m),
     {"sail", 0},  // (not in Feel: handled apart)
     {"helm_x", offsetof(Feel, helm)}, {"helm_y", offsetof(Feel, helm) + sizeof(double)}, {"helm_z", offsetof(Feel, helm) + 2 * sizeof(double)},
     {"bow_x", offsetof(Feel, bow)}, {"bow_y", offsetof(Feel, bow) + sizeof(double)}, {"bow_z", offsetof(Feel, bow) + 2 * sizeof(double)},
@@ -1189,7 +1225,103 @@ uint64_t tides_pick(float pos[3]) {
     return u;
 }
 
+static void floats_str(char *buf, size_t size, const float *f, int n) {
+    size_t at = 0;
+    buf[0] = 0;
+    for (int i = 0; i < n && at + 20 < size; i++) at += (size_t)snprintf(buf + at, size - at, "%s%.6g", i ? " " : "", (double)f[i]);
+}
+// `boat bones` (ACCEPTANCE_GATES G02, tool T6): the skinning palettes the renderer drew on Link in its last whole frame,
+// after the seat's move, with the boat's place and axes. Opens the renderer's capture window for a second; until a
+// frame is there it answers ready false (ask again after a frame or two).
+static void cmd_boat_bones(ControlReply *r) {
+    static TidesBones tb;   // (commands run one at a time, on the presenting thread)
+    bones_link_set();       // (his root at once, so the window's first frame has it)
+    atomic_store(&g_bones_until, plat_now_ns() + 1000000000ull);
+    bool ok = tides_bones_latest(&tb);
+    control_field_bool(r, "ready", ok);
+    if (!ok) return;
+    size_t cap = (size_t)TIDES_BONES_MTX * 12 * 20 + 64;
+    char *buf = malloc(cap), key[32];
+    if (!buf) { control_fail(r, "out of memory"); return; }
+    control_field_int(r, "frame", (int64_t)tb.frame);
+    control_field_int(r, "npal", tb.npal); control_field_int(r, "dropped", tb.dropped);
+    floats_str(buf, cap, tb.link, 3); control_field_str(r, "link", buf);
+    control_field_bool(r, "seated", tb.seated != 0);
+    if (tb.seated) {   // (the seat as the renderer used it in that frame: the bench's place, the boat's bow and up)
+        control_field_num(r, "seat_w", tb.seat.w);
+        floats_str(buf, cap, tb.seat.target, 3); control_field_str(r, "seat_target", buf);
+        floats_str(buf, cap, tb.seat.fwd, 3); control_field_str(r, "seat_fwd", buf);
+        floats_str(buf, cap, tb.seat.up, 3); control_field_str(r, "seat_up", buf);
+        control_field_num(r, "seat_x", feel.seat_x); control_field_num(r, "seat_y", feel.seat_y);
+    }
+    pthread_mutex_lock(&lock);
+    control_field_bool(r, "helm", atomic_load(&helm));
+    if (pose.ok) {   // (the body's place and axes at the last physics step: rows = its own x (the bow), y (up), z)
+        float bp[3] = {(float)pose.pos[0], (float)pose.pos[1], (float)pose.pos[2]}, br[9];
+        for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) br[3 * i + k] = (float)pose.rot[i][k];
+        floats_str(buf, cap, bp, 3); control_field_str(r, "boat_pos", buf);
+        floats_str(buf, cap, br, 9); control_field_str(r, "boat_rot", buf);
+    }
+    pthread_mutex_unlock(&lock);
+    for (int i = 0; i < tb.npal; i++) {
+        const TidesBonePal *p = &tb.pal[i];
+        int n = p->n < TIDES_BONES_MTX ? (int)p->n : TIDES_BONES_MTX;
+        snprintf(key, sizeof key, "pal%d", i);
+        snprintf(buf, cap, "%u %d %016llx %llx", p->n, p->moved, (unsigned long long)p->vs, (unsigned long long)p->addr);
+        control_field_str(r, key, buf);   // matrices, moved (0 game, 1 seat, 2 swim), vertex shader, address
+        snprintf(key, sizeof key, "pal%d_m", i);
+        floats_str(buf, cap, &p->m[0][0], n * 12);
+        control_field_str(r, key, buf);
+    }
+    free(buf);
+}
+// `waterh <x> <z>` (ACCEPTANCE_GATES G01b, tool T3): the still water surface the sea's vertex shaders draw at that
+// point, from the water tiles of the renderer's last captured frame (the area must be streamed in round the camera, and
+// our sea shaders on: the capture hangs on their draws), and the swell our shaders add there now.
+static void cmd_waterh(int argc, char **argv, ControlReply *r) {
+    atomic_store(&g_waterh_until, plat_now_ns() + 2000000000ull);
+    if (argc == 3 && !strcmp(argv[1], "dump")) {   // (debugging: one captured draw's constants and textures)
+        char *buf = malloc(8192);
+        if (!buf) { control_fail(r, "out of memory"); return; }
+        int n = tides_waterh_dump(atoi(argv[2]), buf, 8192);
+        control_field_int(r, "tiles", n); control_field_str(r, "draw", buf);
+        free(buf);
+        return;
+    }
+    char *e1 = NULL, *e2 = NULL;
+    double x = argc == 3 ? strtod(argv[1], &e1) : 0, z = argc == 3 ? strtod(argv[2], &e2) : 0;
+    if (argc != 3 || e1 == argv[1] || *e1 || e2 == argv[2] || *e2 || !isfinite(x) || !isfinite(z)) {
+        control_fail(r, "Usage: waterh <x> <z> | waterh dump <draw>"); return;
+    }
+    TidesWaterH w;
+    tides_waterh_query(x, z, &w);
+    bool have = false;
+    double swell = tides_swell_at(x, z, &have);
+    control_field_bool(r, "ready", w.ready);
+    if (!w.ready) return;
+    control_field_num(r, "x", x); control_field_num(r, "z", z);
+    control_field_int(r, "frame", (int64_t)w.frame); control_field_int(r, "tiles", w.tiles);
+    control_field_bool(r, "covered", w.covered);
+    // has_water: a water tile holds the point, its height was read, and it stands above the ground there (when the
+    // ground could be read too; otherwise the first two alone, and ground_ok says so)
+    control_field_bool(r, "has_water", w.covered && w.tex_ok && (!w.ground_ok || w.depth > 0));
+    control_field_bool(r, "tex_ok", w.tex_ok); control_field_bool(r, "ground_ok", w.ground_ok);
+    if (w.why[0]) control_field_str(r, "why", w.why);
+    if (w.covered) {
+        control_field_num(r, "tile_x", w.tile_x); control_field_num(r, "tile_z", w.tile_z); control_field_num(r, "tile_size", w.tile_size);
+        control_field_int(r, "layer", w.layer);
+    }
+    if (w.tex_ok) {
+        control_field_num(r, "still_y", w.still_y); control_field_num(r, "fine_y", w.fine_y);
+        control_field_num(r, "parent_y", w.parent_y); control_field_num(r, "morph", w.morph);
+        char b[128]; snprintf(b, sizeof b, "%.6g %.6g %.6g %.6g", w.raw[0], w.raw[1], w.raw[2], w.raw[3]);
+        control_field_str(r, "raw", b);
+    }
+    if (w.ground_ok) { control_field_num(r, "ground_y", w.ground_y); control_field_num(r, "depth", w.depth); }
+    control_field_bool(r, "swell_on", have); control_field_num(r, "swell_y", swell);
+}
 static void cmd_boat(int argc, char **argv, ControlReply *r) {
+    if (argc == 2 && !strcmp(argv[1], "bones")) { cmd_boat_bones(r); return; }
     if (argc == 2 && !strcmp(argv[1], "eyewater")) {  // (testing: the camera's eye against the shaders' water under it)
         double e[3], t = wave_time();
         if (!control_cell_get(&control_cell_camera_eye, e) || t < 0) { control_fail(r, "no camera or no wave set"); return; }
@@ -1388,10 +1520,25 @@ static void cmd_boat(int argc, char **argv, ControlReply *r) {
     pthread_mutex_unlock(&lock);
 }
 
+// `get` / `set haze_density | cutoff_m` (runtime/control_settings.c asks here first): the feel keys of the same names
+bool tides_setting(const char *key, const char *value, double *out) {
+    if (strcmp(key, "haze_density") && strcmp(key, "cutoff_m")) return false;
+    double *p = !strcmp(key, "haze_density") ? &feel.haze_density : &feel.cutoff_m;
+    if (value) {
+        char *end; double v = strtod(value, &end);
+        if (end == value || *end || !isfinite(v) || v < 0 || v > 1e6) return false;
+        pthread_mutex_lock(&lock); *p = v; pthread_mutex_unlock(&lock);
+    }
+    *out = *p;
+    return true;
+}
+
 void tides_boat_control_init(void) {
     static const ControlCmd cmds[] = {
         {"boat", "[helm on|off | <name> <number> | feel | stats reset | pick]",
          "Tides: the raft's place, heading, speed and turn rate, the helm, its tuning and the smoothness figures", cmd_boat},
+        {"waterh", "<x> <z>", "Tides: the still water surface the sea is drawn at there (still_y), the swell on top (swell_y), has_water",
+         cmd_waterh},
     };
     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
 }

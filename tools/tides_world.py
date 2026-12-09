@@ -52,6 +52,11 @@ def movz(old, new):
     return p
 
 
+def F32(v):
+    """v as the nearest single float."""
+    return struct.unpack('<f', struct.pack('<f', v))[0]
+
+
 def movf(old, new):
     """mov wN, #<bits of float old> -> the bits of float new."""
     return movz(F(old), F(new))
@@ -233,6 +238,22 @@ PATCHES = {
     # a unit, or without that quarter's compound file, has nothing to wait for (the world paused there otherwise)
     0x700109dd08: raw(0xf941cc08, '{ extern int rt_tides_world_ground_ready(uint64_t, uint64_t); if (rt_tides_world_ground_ready(c->x[0], c->x[1])) '
                                   '{ c->x[0] = 1; return; } c->x[8] = LD64(c->x[0] + 0x398); }'),     # ldr x8, [x0, #0x398]
+    # "are the map units ready at this place" (a stage waits on it when it starts: a save or a warp past the old grid
+    # never got an answer): the unit of the place's section in the grown frame
+    0x70010a10e8: raw(0xbd400260, '{ union { uint32_t u; float f; } x_, z_; x_.u = LD32(c->x[19]); z_.u = LD32(c->x[19] + 8); '
+                                  'int ci = (int)__builtin_floorf(x_.f / 1000.0f) + %d, ri = (int)__builtin_floorf(z_.f / 1000.0f) + %d; '
+                                  'if (ci < 0 || ci >= %d || ri < 0 || ri >= %d) goto L_70010a1144; '
+                                  'c->x[9] = (uint32_t)(ci * %d + ri); c->x[8] = 0; goto L_70010a10b8; }' % (OX + 5, OZ + 4, W, H, H)),   # ldr s0, [x19]
+    # "is this quarter of the unit near the place" (its static compound is then asked for, and the unit's ground is
+    # ready only when every near quarter has its compound): a new section's quarter without a compound file is never
+    # near (the start of a stage past the old grid never ended otherwise: quarters 1 1 2 1, run pP)
+    0x700109db48: raw(0x39cd4009, '{ extern int rt_tides_world_compound_missing(uint64_t, uint32_t); '
+                                  'if (rt_tides_world_compound_missing(c->x[0], (uint32_t)c->x[1])) { c->x[0] = 0; return; } '
+                                  'c->x[9] = (uint32_t)(int32_t)(int8_t)LD8(c->x[0] + 0x350); }'),   # ldrsb w9, [x0, #0x350]
+    # a unit's wait for one quarter's static compound: a new section's quarter without a compound file has none
+    0x700109d600: raw(0xa9bc7bfd, '{ extern int rt_tides_world_compound_missing(uint64_t, uint32_t); '
+                                  'if (rt_tides_world_compound_missing(c->x[0], (uint32_t)c->x[1])) { c->x[0] = 2; return; } '
+                                  'uint64_t ea = c->sp - 0x40; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'),   # stp x29, x30, [sp, #-0x40]!
     # the distance pass (which units are near): the centre's row at entry, the whole grid at the first column's end
     0x700109ff40: raw(0x1a8d0051, '{ extern void rt_tides_world_dist_z(int32_t); c->x[17] = (uint32_t)((c->nzcv >> 30) & 1 ? c->x[2] : c->x[13]); '
                                   'rt_tides_world_dist_z((int32_t)c->x[17]); }'),                 # csel w17, w2, w13, eq
@@ -294,6 +315,9 @@ PATCHES = {
                       % (F(6000.0) << 32 | F(8000.0), F(45.0))),                                    # stp x8, x9, [sp, #0x10]
     # ---- a save loads where it was made: the "inside the world" test
     0x7000c44090: flit(LIT_P5000, 5000.0, 8000.0), 0x7000c440a0: movf(4000.0, 6000.0),
+    # ---- a stage starts where the save (or a warp) says: the start position's clamp to the world, 0.01 m inside
+    0x7000c49058: flit(0x70016a187c, F32(-4999.99), F32(-7999.99)), 0x7000c4906c: flit(0x70016a0e44, F32(4999.99), F32(7999.99)),
+    0x7000c49088: flit(0x70016a155c, F32(-3999.99), F32(-5999.99)), 0x7000c4909c: flit(0x70016a19ec, F32(3999.99), F32(5999.99)),
     # ---- area statistics: the query's "inside the world" test, the 2 x 2 window of quarters, the quarter's name
     0x700117a530: flit(LIT_P5000, 5000.0, 8000.0), 0x700117a540: movf(4000.0, 6000.0),
     0x700117a880: flit(LIT_P5000, 5000.0, 8000.0), 0x700117a890: movf(4000.0, 6000.0),
@@ -353,6 +377,29 @@ PATCHES = {
     0x700122b910: movz(0xa, W), 0x700122bf74: movz(0xa, W), 0x700122c504: movz(0xa, W), 0x700122ca18: movz(0xa, W),
     0x7001229d64: movz(0x500, W * H * 16), 0x700122c4d8: movz(0x500, W * H * 16), 0x700122c820: movz(0x500, W * H * 16),
     0x7001229d04: movz(0x50, W * H), 0x700122c4dc: movz(0x50, W * H), 0x700122c81c: movz(0x50, W * H),
+    # ---- TeraTree, the tree lists (what is drawn). Their 10 x 8 section records are member arrays of one object,
+    # walked by unrolled loops: not growable. A tree is kept as a 16-bit fraction of its record's kilometre square
+    # (0x70013cd590) and the record's corner goes to the shader (0x70013cbe00), so a record serves one section: which
+    # one, and how many trees it holds, comes from the mod (runtime/tides_world.c: TreeRecords.txt, TreeCapacity.txt)
+    0x70013ca400: raw(0xd102c3ff, '{ extern int rt_tides_world_tree_has(uint64_t); if (!rt_tides_world_tree_has(c->x[2])) '
+                                  '{ c->x[0] = 0xffffffffu; return; } c->sp -= 0xb0; }'),                     # sub sp, sp, #0xb0
+    0x70013cc804: raw(0x2a0003f4, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[20] = rt_tides_world_tree_rec(c->x[22], 0); }'),   # mov w20, w0 (the record's column)
+    0x70013cca38: raw(0x2a0003fa, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[26] = rt_tides_world_tree_rec(c->x[24], 0); }'),   # mov w26, w0 (the record's column)
+    0x70013cdc7c: raw(0x2a0003f8, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[24] = rt_tides_world_tree_rec(c->x[23], 0); }'),   # mov w24, w0 (the record's column)
+    0x70013ce24c: raw(0x2a0003f7, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[23] = rt_tides_world_tree_rec(c->x[22], 0); }'),   # mov w23, w0 (the record's column)
+    0x70013ceb18: raw(0x2a0003f6, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[22] = rt_tides_world_tree_rec(c->x[20], 0); }'),   # mov w22, w0 (the record's column)
+    0x70013cec60: raw(0x2a0003f6, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[22] = rt_tides_world_tree_rec(c->x[21], 0); }'),   # mov w22, w0 (the record's column)
+    0x70013c760c: raw(0x0aa87d00, '{ extern uint32_t rt_tides_world_tree_iz(void); c->x[0] = rt_tides_world_tree_iz(); }'),   # bic w0, w8, w8, asr #31 (the row, after the column's call)
+    0x70013cc450: raw(0x11001508, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[8] = rt_tides_world_tree_rec(c->x[19], 0); }'),   # add w8, w8, #5
+    0x70013cc484: raw(0x11001129, '{ extern uint32_t rt_tides_world_tree_rec(uint64_t, int); c->x[9] = rt_tides_world_tree_rec(c->x[19], 1); }'),   # add w9, w9, #4
+    0x70013cd59c: raw(0x51001448, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); c->x[8] = (uint32_t)(rt_tides_world_tree_sec((uint32_t)c->x[2], (uint32_t)c->x[3], 0) - 5); }'),   # sub w8, w2, #5
+    0x70013cd5a8: raw(0x51001068, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); c->x[8] = (uint32_t)(rt_tides_world_tree_sec((uint32_t)c->x[2], (uint32_t)c->x[3], 1) - 4); }'),   # sub w8, w3, #4
+    0x70013cb6f0: raw(0x39000101, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); ST8(c->x[8], rt_tides_world_tree_sec((uint32_t)c->x[1], (uint32_t)c->x[2], 0)); }'),   # strb w1, [x8]
+    0x70013cb6f8: raw(0x39000502, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); ST8(c->x[8] + 1, rt_tides_world_tree_sec((uint32_t)c->x[1], (uint32_t)c->x[2], 1)); }'),   # strb w2, [x8, #1]
+    0x70013c86d8: raw(0x72a00080, '{ extern uint64_t rt_tides_world_tree_heap(void); c->x[0] = (uint32_t)rt_tides_world_tree_heap(); }'),   # movk w0, #4, lsl #16 (0x4b000)
+    0x70013cc6a4: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),    # add x9, x9, #0xe9c
+    0x70013cc84c: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),
+    0x70013cca6c: raw(0x913a718c, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[12] = rt_tides_world_tree_cap(); }'),  # add x12, x12, #0xe9c
     # ---- the map screen's pin: a place inside the world
     0x7000da7214: flit(LIT_M5000, -5000.0, -8000.0), 0x7000da7224: flit(LIT_P5000, 5000.0, 8000.0),
     0x7000da7230: movf(-4000.0, -6000.0), 0x7000da7244: movf(4000.0, 6000.0),

@@ -139,6 +139,22 @@ int rt_tides_world_ground_ready(uint64_t unit, uint64_t pos) {
     return s_compound_known[i][j][q] == 2;
 }
 
+// ---- a new section's unit waits for a quarter's static compound (the stage's start loads the near quarters and waits
+// for each): 1 when the mod has no file for that quarter, so there is nothing to wait for (the start of a stage
+// past the old grid never ended otherwise: runs pM, pN)
+int rt_tides_world_compound_missing(uint64_t unit, uint32_t q) {
+    int col = (int8_t)LD8(unit + 0x350), row = (int8_t)LD8(unit + 0x351);
+    if (col >= 0 && col < 10 && row >= 0 && row < 8) return 0;
+    int i = col + TW_OX, j = row + TW_OZ;
+    if (i < 0 || i >= TW_W || j < 0 || j >= TW_H || q > 3) return 0;
+    if (!s_compound_known[i][j][q]) {
+        char rel[96], host[1024];
+        snprintf(rel, sizeof rel, "Physics/StaticCompound/MainField/%c-%d-%d.shksc", k_letters[i], row + 1, (int)q);
+        s_compound_known[i][j][q] = mods_find_file("", rel, host, sizeof host, NULL, 0) ? 1 : 2;
+    }
+    return s_compound_known[i][j][q] == 2;
+}
+
 // ---- the map units' distance pass (PlacementMapMgr): every grid unit gets its distance in sections from the centre
 // and goes on the list the game then sorts. The game's own loop is unrolled for 10 x 8; it runs its first column,
 // then this redoes the whole grid and ends the loop.
@@ -248,6 +264,127 @@ void rt_tides_world_phys_bounds(Cpu *c) {
         (unsigned)c->x[22], (unsigned)c->x[23], (unsigned)c->x[25], v[0], v[2], v[3], v[4], v[5], v[6], v[8]);
 }
 
+// ---- TeraTree, the tree lists: how many trees each record can hold. The game's table (two kinds x 8 rows x 10
+// columns, baked from its own trees: 24,066 in all) sizes the lists' buffers when they are made; a tree past its
+// record's number is dropped. A mod that moves trees gives its own numbers in romfs/Tides/TreeCapacity.txt: 160
+// whole numbers, kind 0 then kind 1, each 8 rows of 10 columns (the record's row, then its column); -1 keeps the
+// game's number. Measured: 24,167 in all works, 38,864 crashes at start (a buffer elsewhere is sized for the game's
+// total), so the numbers are to be MOVED between records, the total kept at the game's.
+#define TREE_CAP_TABLE 0x7001726e9cull  // (1.9.0)
+static uint32_t s_tree_cap[2 * 8 * 10 + 80];  // (+ slack: the game's third block is other data, never read by kind)
+static int s_tree_cap_done;
+
+uint64_t rt_tides_world_tree_cap(void) {
+    if (!s_tree_cap_done) {
+        for (int i = 0; i < 2 * 8 * 10 + 80; i++) s_tree_cap[i] = LD32(TREE_CAP_TABLE + 4 * (uint64_t)i);
+        char host[1024];
+        if (mods_find_file("", "Tides/TreeCapacity.txt", host, sizeof host, NULL, 0)) {
+            FILE *f = fopen(host, "r");
+            int n = 0, changed = 0;
+            unsigned long long own = 0, sum = 0;
+            for (int i = 0; i < 160; i++) own += s_tree_cap[i];
+            for (int v; f && n < 160 && fscanf(f, "%d", &v) == 1; n++)
+                if (v >= 0 && v <= 20000 && (uint32_t)v != s_tree_cap[n]) { s_tree_cap[n] = (uint32_t)v; changed++; }
+            if (f) fclose(f);
+            for (int i = 0; i < 160; i++) sum += s_tree_cap[i];
+            LOG("[tides world] tree capacity from %s: %d numbers read, %d records changed, %llu trees in all (the game's %llu)%s" "\n",
+                host, n, changed, sum, own, sum > own + 101 ? ": MORE than measured to work" : "");
+        }
+        s_tree_cap_done = 1;
+    }
+    return (uint64_t)(uintptr_t)s_tree_cap;
+}
+
+// ---- TeraTree, the tree lists: which section each of the 80 records serves. A tree's place is kept as a 16-bit
+// fraction of its record's kilometre square, and the record's corner goes to the shader, so a record serves exactly
+// one section. The game's own: record (column, row) of the old 10 x 8 grid serves that section. A mod moves records
+// to the sections that need trees in romfs/Tides/TreeRecords.txt, one line each: "<record column 0..9> <record row
+// 0..7> <section>" (e.g. "1 3 L-4"); the section the record served before then has no trees drawn from its
+// TeraTree file, and neither has any section without a record.
+static int8_t s_tree_rec[TW_W][TW_H];   // the section's record (row * 10 + column), -1: none
+static int8_t s_tree_sec[80][2];        // the record's section: column, row index (the old grid's A-1 is 0, 0)
+static int s_tree_rec_done;
+
+static void tree_records(void) {
+    if (s_tree_rec_done) return;
+    memset(s_tree_rec, -1, sizeof s_tree_rec);
+    for (int iz = 0; iz < 8; iz++)
+        for (int ix = 0; ix < 10; ix++) {
+            s_tree_rec[ix + TW_OX][iz + TW_OZ] = (int8_t)(iz * 10 + ix);
+            s_tree_sec[iz * 10 + ix][0] = (int8_t)ix; s_tree_sec[iz * 10 + ix][1] = (int8_t)iz;
+        }
+    char host[1024];
+    if (mods_find_file("", "Tides/TreeRecords.txt", host, sizeof host, NULL, 0)) {
+        FILE *f = fopen(host, "r");
+        int moved = 0, ix, iz, num;
+        char letter;
+        while (f && fscanf(f, " %d %d %c-%d", &ix, &iz, &letter, &num) == 4) {
+            const char *at = strchr(k_letters, letter);
+            int i = at ? (int)(at - k_letters) : -1, j = num - 1 + TW_OZ;
+            if (ix < 0 || ix > 9 || iz < 0 || iz > 7 || i < 0 || i >= TW_W || j < 0 || j >= TW_H) continue;
+            int rec = iz * 10 + ix, oi = s_tree_sec[rec][0] + TW_OX, oj = s_tree_sec[rec][1] + TW_OZ;
+            if (s_tree_rec[oi][oj] == rec) s_tree_rec[oi][oj] = -1;                 // (the section it served)
+            if (s_tree_rec[i][j] >= 0) { int r2 = s_tree_rec[i][j]; s_tree_sec[r2][0] = s_tree_sec[r2][1] = -100; }  // (the section's old record: free)
+            s_tree_rec[i][j] = (int8_t)rec;
+            s_tree_sec[rec][0] = (int8_t)(i - TW_OX); s_tree_sec[rec][1] = (int8_t)(j - TW_OZ);
+            moved++;
+        }
+        if (f) fclose(f);
+        LOG("[tides world] tree records from %s: %d moved" "\n", host, moved);
+    }
+    s_tree_rec_done = 1;
+}
+
+static int tree_section(uint64_t pos, int *i, int *j) {
+    union { uint32_t u; float f; } x, z;
+    x.u = LD32(pos); z.u = LD32(pos + 8);
+    *i = (int)floorf(x.f / 1000.0f) + 5 + TW_OX; *j = (int)floorf(z.f / 1000.0f) + 4 + TW_OZ;
+    return *i >= 0 && *i < TW_W && *j >= 0 && *j < TW_H;
+}
+
+// Has the place's section a record (a tree elsewhere is left out of the lists)
+int rt_tides_world_tree_has(uint64_t pos) {
+    int i, j;
+    tree_records();
+    return tree_section(pos, &i, &j) && s_tree_rec[i][j] >= 0;
+}
+
+// The record of the place's section: its column (which 0) or row (which 1); a place without one gets the game's
+// own clamped answer (nothing is stored for it: the place does not fit the record's square)
+static __thread int s_tree_iz;
+uint32_t rt_tides_world_tree_rec(uint64_t pos, int which) {
+    int i, j, ix, iz;
+    tree_records();
+    if (tree_section(pos, &i, &j) && s_tree_rec[i][j] >= 0) { ix = s_tree_rec[i][j] % 10; iz = s_tree_rec[i][j] / 10; }
+    else {
+        ix = i - TW_OX < 0 ? 0 : i - TW_OX > 9 ? 9 : i - TW_OX;
+        iz = j - TW_OZ < 0 ? 0 : j - TW_OZ > 7 ? 7 : j - TW_OZ;
+    }
+    s_tree_iz = iz;
+    return (uint32_t)(which ? iz : ix);
+}
+uint32_t rt_tides_world_tree_iz(void) { return (uint32_t)s_tree_iz; }
+
+// The section a record serves: its column (which 0) or row index (which 1), the old grid's A-1 being 0, 0
+int32_t rt_tides_world_tree_sec(uint32_t ix, uint32_t iz, int which) {
+    tree_records();
+    if (ix > 9 || iz > 7) return which ? (int32_t)iz : (int32_t)ix;
+    return s_tree_sec[iz * 10 + ix][which];
+}
+
+// The tree lists' heap (0x4b000 bytes for the game's own numbers): grown in step with the capacity
+uint64_t rt_tides_world_tree_heap(void) {
+    unsigned long long own = 0, now = 0;
+    rt_tides_world_tree_cap();
+    for (int i = 0; i < 160; i++) { own += LD32(TREE_CAP_TABLE + 4 * (uint64_t)i); now += s_tree_cap[i]; }
+    uint64_t size = 0x4b000;
+    if (own && now > own) {
+        size = (uint64_t)((double)size * (double)now / (double)own * 1.05) + 0xfff & ~0xfffull;
+        LOG("[tides world] tree list heap %#llx bytes (the game's 0x4b000) for %llu trees (the game's %llu)" "\n", (unsigned long long)size, now, own);
+    }
+    return size;
+}
+
 // ---- is the position (three floats) inside the old 10 x 8 km grid
 int rt_tides_world_old_grid(uint64_t pos) {
     float x, z;
@@ -275,6 +412,7 @@ RT_ON_RESET(tides_world_reset) {
     memset(s_compound_known, 0, sizeof s_compound_known);
     memset(s_beco, 0, sizeof s_beco);
     memset(s_worlds, 0, sizeof s_worlds);
+    s_tree_rec_done = s_tree_cap_done = 0;
 }
 
 static bool peek(uint64_t a, void *v, size_t n) { return control_mem_peek(a, v, n); }
@@ -302,8 +440,10 @@ static void cmd_units(int reach, ControlReply *r) {
         int32_t f340 = 0, kind = 0;
         uint8_t b1 = 0;
         peek(u + 0x340, &f340, 4); peek(u + 0x388, &kind, 4); peek(u + 1, &b1, 1);
-        snprintf(val, sizeof val, "%s col %d row %d dist %d state %d first %d objs %d f340 %d kind %d b1 %d", text + (strlen(text) > 14 ? 14 : 0), xz[0],
-                 xz[1] + 1, dist, state, first, objs, f340, kind, b1);
+        int32_t q[4] = {-1, -1, -1, -1};
+        for (int k = 0; k < 4; k++) peek(u + 0x190 + 0x58 * (uint64_t)k, &q[k], 4);
+        snprintf(val, sizeof val, "%s col %d row %d dist %d state %d first %d objs %d f340 %d kind %d b1 %d quarters %d %d %d %d",
+                 text + (strlen(text) > 14 ? 14 : 0), xz[0], xz[1] + 1, dist, state, first, objs, f340, kind, b1, q[0], q[1], q[2], q[3]);
         control_field_str(r, key, val);
         if (++shown >= 60) break;
     }

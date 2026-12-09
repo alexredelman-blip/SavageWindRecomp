@@ -397,6 +397,9 @@ PATCHES = {
     0x70013cb6f0: raw(0x39000101, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); ST8(c->x[8], rt_tides_world_tree_sec((uint32_t)c->x[1], (uint32_t)c->x[2], 0)); }'),   # strb w1, [x8]
     0x70013cb6f8: raw(0x39000502, '{ extern int32_t rt_tides_world_tree_sec(uint32_t, uint32_t, int); ST8(c->x[8] + 1, rt_tides_world_tree_sec((uint32_t)c->x[1], (uint32_t)c->x[2], 1)); }'),   # strb w2, [x8, #1]
     0x70013c86d8: raw(0x72a00080, '{ extern uint64_t rt_tides_world_tree_heap(void); c->x[0] = (uint32_t)rt_tides_world_tree_heap(); }'),   # movk w0, #4, lsl #16 (0x4b000)
+    # ---- the terrain scene's heap ("Terrain Scene", 0x1900000): grown with the mod's tscb area count (the terrain
+    # tree's nodes ran it out with the 15-island world's 15,678 areas: a NULL node written at 0 while loading, 9 Dec)
+    0x7000c5f614: raw(0x52a03200, '{ extern uint64_t rt_tides_world_terrain_heap(void); c->x[0] = (uint32_t)rt_tides_world_terrain_heap(); }'),   # mov w0, #0x1900000
     0x70013cc6a4: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),    # add x9, x9, #0xe9c
     0x70013cc84c: raw(0x913a7129, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[9] = rt_tides_world_tree_cap(); }'),
     0x70013cca6c: raw(0x913a718c, '{ extern uint64_t rt_tides_world_tree_cap(void); c->x[12] = rt_tides_world_tree_cap(); }'),  # add x12, x12, #0xe9c

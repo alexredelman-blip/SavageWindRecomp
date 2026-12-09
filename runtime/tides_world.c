@@ -386,6 +386,40 @@ uint64_t rt_tides_world_tree_heap(void) {
     return size;
 }
 
+// ---- The terrain scene's heap ("Terrain Scene", made at 0x7000c5f5ec: 0x1900000 bytes for the game's MainField.tscb,
+// 9,033 areas). The terrain tree lives in it (a node of 0xc8 bytes per area, made in 0x7001452954, and each area's own
+// data); a mod's tscb with many more areas runs it out: operator new returns NULL in the tree's insert and the node's
+// constructor (0x7001444da8) writes at 0 while the stage loads (the 15-island world, 15,678 areas: 9 Dec). Grown in
+// step with the mod's area count (the tscb header's word at 0x1C, big-endian), with a quarter more as margin; the
+// game's own size without a mod tscb or with no more areas than the game's. SAVAGEWIND_TIDES_TERRAIN_HEAP_MB overrides.
+#define TERRAIN_HEAP 0x1900000ull
+#define TERRAIN_AREAS 9033u
+uint64_t rt_tides_world_terrain_heap(void) {
+    static int said;
+    uint64_t size = TERRAIN_HEAP;
+    unsigned n = 0;
+    char host[1024];
+    if (mods_find_file("", "Terrain/A/MainField.tscb", host, sizeof host, NULL, 0)) {
+        FILE *f = fopen(host, "rb");
+        unsigned char h[0x20];
+        if (f) {
+            if (fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "TSCB", 4))
+                n = (unsigned)h[0x1c] << 24 | (unsigned)h[0x1d] << 16 | (unsigned)h[0x1e] << 8 | (unsigned)h[0x1f];
+            fclose(f);
+        }
+        if (n > TERRAIN_AREAS && n < 1000000u)
+            size = ((uint64_t)((double)TERRAIN_HEAP * (double)n / (double)TERRAIN_AREAS * 1.25) + 0xfffff) & ~0xfffffull;
+    }
+    const char *e = getenv("SAVAGEWIND_TIDES_TERRAIN_HEAP_MB");
+    if (e && atoi(e) > 0 && atoi(e) <= 1024) size = (uint64_t)atoi(e) << 20;
+    if (said < 4 && (!said || size != TERRAIN_HEAP)) {
+        LOG("[tides world] terrain scene heap %#llx bytes (the game's %#llx) for %u areas in the mod's MainField.tscb (the game's %u)%s" "\n",
+            (unsigned long long)size, TERRAIN_HEAP, n, TERRAIN_AREAS, e ? " (SAVAGEWIND_TIDES_TERRAIN_HEAP_MB)" : "");
+        said++;
+    }
+    return size;
+}
+
 // ---- is the position (three floats) inside the old 10 x 8 km grid
 int rt_tides_world_old_grid(uint64_t pos) {
     float x, z;

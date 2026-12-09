@@ -1239,6 +1239,8 @@ bool mods_session_pending_restart(const char *root) {
     return differs;
 }
 
+bool mods_session_started(void) { return g_mod_session_started; }
+
 int mods_active_count(void) {
     if (g_mod_session_started) return g_mod_layer_count;
     return mods_env_override(NULL, 0) ? 1 : 0;

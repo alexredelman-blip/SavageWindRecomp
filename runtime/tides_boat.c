@@ -194,7 +194,8 @@ static Feel feel = {
 // swell, `boat eyewater`). The mod names it in romfs/Tides/SeaLevel.txt (one number, e.g. 93.72: the build's own sea);
 // SAVAGEWIND_TIDES_SEA_LEVEL overrides; `set sea_level <m>` changes it while playing (`get sea_level`). Without a file
 // it is 245 (D-206: the sea of the first playtest's overlays, which carry no file and behave as before). Read once, at
-// the first use after the mods are known, and again after a reset. The sea the screen shows is the mod's own water data,
+// the first use after the mods are known (asked before that, e.g. over the socket at the start screen, it answers from
+// the environment or the default and reads again later), and again after a reset. The sea the screen shows is the mod's own water data,
 // not this number: our sea shaders add their swell to the game's water height and hold no level of their own.
 #define SEA_LEVEL_DEFAULT 245.0
 #define SEA_LEVEL_MIN (-1000.0)
@@ -209,8 +210,9 @@ double tides_sea_level(void) {
         const char *e = getenv("SAVAGEWIND_TIDES_SEA_LEVEL"), *from = "the default";
         bool got = false;
         v = SEA_LEVEL_DEFAULT;
+        bool mods = mods_session_started();
         if (e && *e) { char *end; v = strtod(e, &end); got = end != e; from = "SAVAGEWIND_TIDES_SEA_LEVEL"; }
-        else if (mods_find_file("", "Tides/SeaLevel.txt", host, sizeof host, NULL, 0)) {
+        else if (mods && mods_find_file("", "Tides/SeaLevel.txt", host, sizeof host, NULL, 0)) {
             FILE *f = fopen(host, "r");
             got = f && fscanf(f, "%lf", &v) == 1;
             if (f) fclose(f);
@@ -220,6 +222,7 @@ double tides_sea_level(void) {
             LOG("[boat] sea level: %s holds no level from %g to %g m: %g m is used\n", from, SEA_LEVEL_MIN, SEA_LEVEL_MAX, SEA_LEVEL_DEFAULT);
             v = SEA_LEVEL_DEFAULT;
         }
+        if (!mods) return v;   // (no session yet: not kept)
         uint64_t b; memcpy(&b, &v, 8);
         atomic_store_explicit(&g_sea_bits, b, memory_order_relaxed);   // (two threads may get here at once: the same number)
         if (!atomic_exchange_explicit(&g_sea_known, 1, memory_order_release)) LOG("[boat] sea level: %g m (%s)\n", v, from);
@@ -251,7 +254,7 @@ static _Atomic int g_haze_known;
 static _Atomic uint32_t g_cam_sin_bits, g_cam_cos_bits = 0x3f800000u;  // the camera's pitch (its sine and cosine, float bits)
 bool control_camera_view(float view[12]);  // the world camera's view matrix (the backend; false: none)
 static void haze_load(void) {
-    if (atomic_load_explicit(&g_haze_known, memory_order_acquire)) return;
+    if (atomic_load_explicit(&g_haze_known, memory_order_acquire) || !mods_session_started()) return;  // (no session yet: later)
     double d = 0, c = 0, f = 200.0, t = 0.65;
     const char *e = getenv("SAVAGEWIND_TIDES_HAZE"), *from = NULL;
     char host[1024];

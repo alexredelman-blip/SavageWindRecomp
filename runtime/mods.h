@@ -73,6 +73,8 @@ bool mods_env_override(char *out, size_t cap);
 void mods_session_begin(const char *root);
 // The mods this run loaded, as the log counts them: each one an overlay's savagewind-mods.txt names, each Mods tab mod
 int mods_session_mod_count(void);
+// True once a session's layers are known (mods_session_begin has run): before it, a file a mod carries is not found yet.
+bool mods_session_started(void);
 
 // True if saved enabled mod order in <root>/mods.txt differs from the booted session snapshot.
 bool mods_session_pending_restart(const char *root);
